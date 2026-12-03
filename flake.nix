@@ -25,6 +25,7 @@
         postInstall = ''
           install -Dm644 data/*.desktop -t $out/share/applications
           install -Dm644 data/*.svg -t $out/share/icons/hicolor/scalable/apps
+          install -Dm644 data/*.py -t $out/share/nautilus-python/extensions
         '';
         # fusermount3 must be the setuid wrapper, so it comes from the system PATH.
         preFixup = "gappsWrapperArgs+=(--prefix PATH : ${pkgs.lib.makeBinPath backends})";
