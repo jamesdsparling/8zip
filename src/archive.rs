@@ -1,5 +1,6 @@
 //! Listing and extraction through external tools: `bsdtar` for tar archives, `7zz` for everything else.
 use crate::lazyfs::{Item, Kind};
+use gtk::prelude::FileExt;
 use std::{
     cell::RefCell,
     ffi::OsString,
@@ -113,7 +114,7 @@ fn error_text(stderr: &[u8]) -> String {
 }
 
 fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
-    let out = run(Command::new("7zz").args(["l", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
+    let out = run(Command::new("7zz").args(["l", "-spd", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
     let text = String::from_utf8_lossy(&out).replace('\r', "");
     Ok(text
         .split("\n\n")
@@ -254,20 +255,22 @@ impl Job {
 
     fn run(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
         let tar = is_tar(archive);
-        let mut list_path = dest.as_os_str().to_owned();
-        list_path.push(".list");
-        let list_path = PathBuf::from(list_path);
         let mut list = Vec::new();
         for e in entries {
+            // 7zz trims unquoted names.
+            if !tar {
+                list.push(b'"');
+            }
             for b in e.name.as_bytes() {
-                if tar && b"*?[]\\".contains(b) {
+                if tar && b"*?[]$\\".contains(b) {
                     list.push(b'\\');
                 }
                 list.push(*b);
             }
-            list.push(if tar { 0 } else { b'\n' });
+            list.extend(if tar { &b"\0"[..] } else { b"\"\n" });
         }
-        fs::write(&list_path, list).map_err(|e| e.to_string())?;
+        let (list_file, _) = gtk::gio::File::new_tmp(Some("8zip-XXXXXX")).map_err(|e| e.to_string())?;
+        let list_path = list_file.path().unwrap();
         let mut arg = OsString::from(if tar { "" } else { "-i@" });
         arg.push(&list_path);
         let mut cmd = if tar {
@@ -281,10 +284,9 @@ impl Job {
             c
         } else {
             let mut c = Command::new("7zz");
-            let mut out = OsString::from("-o");
-            out.push(dest);
-            c.args(["x", "-y", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"])
-                .arg(out)
+            // Not `-o`: 7zz replaces `*` in it with the archive's name.
+            c.current_dir(dest)
+                .args(["x", "-y", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"])
                 .arg(arg)
                 .arg("--")
                 .arg(archive)
@@ -292,7 +294,8 @@ impl Job {
                 .stdout(Stdio::piped());
             c
         };
-        let result = self.supervise(&mut cmd, archive, password);
+        let written = fs::write(&list_path, list).map_err(|e| e.to_string());
+        let result = written.and_then(|()| self.supervise(&mut cmd, archive, password));
         let _ = fs::remove_file(list_path);
         result
     }
@@ -405,6 +408,45 @@ mod tests {
         }
         fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
         assert!(Archive::open(&tmp.join("bad.zip"), "").is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn other_files_are_left_alone() {
+        let tmp = std::env::temp_dir().join(format!("8zip-others-{}", std::process::id()));
+        let (src, dir) = (tmp.join("src"), tmp.join("x*"));
+        for d in [&src, &dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let names = ["f.txt", " spaces ", "\"quoted\"", "dollar$"];
+        for name in names {
+            fs::write(src.join(name), "new").unwrap();
+        }
+        let sh =
+            |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
+        sh(
+            "7zz a -bso0 ../t.zip . && bsdtar -czf ../t.tar.gz . && echo > ../other && 7zz a -bso0 ../x\\*/ab.zip ../other",
+        );
+        for (from, name) in [("t.zip", "a*.zip"), ("t.tar.gz", "a*.tar.gz")] {
+            fs::copy(tmp.join(from), dir.join(name)).unwrap();
+            // Where 7zz would extract to if it replaced each `*` with the archive's name.
+            let mine = [dir.join("a*.list"), tmp.join("xa*/aa*/f.txt"), dir.join("aa*/f.txt")];
+            for f in &mine {
+                fs::create_dir_all(f.parent().unwrap()).unwrap();
+                fs::write(f, "mine").unwrap();
+            }
+            let a = Archive::open(&dir.join(name), "").unwrap();
+            assert!(a.entries.iter().all(|e| e.item.path != Path::new("other")), "{name}: listed another archive");
+            let dest = dir.join("a*");
+            Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+            for f in &mine {
+                assert_eq!(fs::read_to_string(f).unwrap(), "mine", "{name}: {}", f.display());
+            }
+            for f in names {
+                assert_eq!(fs::read_to_string(dest.join(f)).unwrap(), "new", "{name}: {f}");
+            }
+            fs::remove_dir_all(dest).unwrap();
+        }
         fs::remove_dir_all(tmp).unwrap();
     }
 
