@@ -1,0 +1,326 @@
+//! Listing and extraction through external tools: `bsdtar` for tar archives, `7zz` for everything else.
+use crate::lazyfs::{Item, Kind};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}},
+    time::{Duration, Instant, SystemTime},
+};
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// Name exactly as stored, used to select it for extraction.
+    pub name: OsString,
+    pub item: Item,
+}
+
+pub struct Archive {
+    pub path: PathBuf,
+    pub entries: Vec<Entry>,
+}
+
+fn is_tar(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let is = |e: &str| name.ends_with(e);
+    [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz"].into_iter().any(is)
+        || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
+}
+
+/// `./a//b` → `a/b`
+fn clean(name: &OsString) -> PathBuf {
+    Path::new(name).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
+}
+
+impl Archive {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let mut entries = if is_tar(&path) { list_tar(&path) } else { list_7z(&path) }?;
+        entries.retain(|e| !e.item.path.as_os_str().is_empty());
+        Ok(Self { path, entries })
+    }
+
+    /// Entries that are `selection` or below it; all entries when empty.
+    pub fn below(&self, selection: &[PathBuf]) -> Vec<Entry> {
+        let picked = |e: &&Entry| selection.is_empty() || selection.iter().any(|s| e.item.path.starts_with(s));
+        self.entries.iter().filter(picked).cloned().collect()
+    }
+
+    /// Direct children of `dir`, including directories the archive only implies. Directories first.
+    pub fn children(&self, dir: &Path) -> Vec<Item> {
+        let mut found = std::collections::BTreeMap::<PathBuf, Item>::new();
+        for e in &self.entries {
+            let Some(first) = e.item.path.strip_prefix(dir).ok().and_then(|p| p.components().next()) else { continue };
+            let path = dir.join(first);
+            if path == e.item.path {
+                found.insert(path, e.item.clone());
+            } else {
+                found.entry(path.clone()).or_insert(Item { path, kind: Kind::Dir, size: None, executable: false, ..e.item });
+            }
+        }
+        let mut items: Vec<Item> = found.into_values().collect();
+        items.sort_by_key(|i| (i.kind != Kind::Dir, i.path.to_string_lossy().to_lowercase()));
+        items
+    }
+}
+
+fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
+    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    if out.status.success() { Ok(out.stdout) } else { Err(error_text(&out.stderr)) }
+}
+
+fn error_text(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(5).collect();
+    if lines.is_empty() { "The archive tool failed".into() } else { lines.join("\n") }
+}
+
+fn list_7z(path: &Path) -> Result<Vec<Entry>, String> {
+    // An empty password makes encrypted headers an error instead of a prompt.
+    let out = run(Command::new("7zz").args(["l", "-slt", "-ba", "-sccUTF-8", "-p", "--"]).arg(path))?;
+    let text = String::from_utf8_lossy(&out).replace('\r', "");
+    Ok(text.split("\n\n").filter_map(|block| {
+        let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
+        let name = OsString::from(get("Path")?);
+        let attrs = get("Attributes").unwrap_or("");
+        let mode = attrs.split(' ').next_back().unwrap_or("");
+        let kind = if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') { Kind::Dir }
+            else if mode.starts_with('l') { Kind::Symlink }
+            else { Kind::File };
+        let mtime = get("Modified").and_then(|m| {
+            let n: Vec<i32> = m.get(..19)?.split(['-', ' ', ':']).map_while(|p| p.parse().ok()).collect();
+            let [y, mo, d, h, mi, s] = n[..] else { return None };
+            gtk::glib::DateTime::from_local(y, mo, d, h, mi, s as f64).ok()
+        }).map_or(0, |t| t.to_unix());
+        Some(Entry { item: Item {
+            path: clean(&name), kind, size: get("Size").and_then(|s| s.parse().ok()), mtime: time(mtime),
+            executable: mode.contains('x') }, name })
+    }).collect())
+}
+
+fn time(unix: i64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(unix.max(0) as u64)
+}
+
+fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
+    let mut at = OsString::from("@");
+    at.push(path);
+    let out = run(Command::new("bsdtar").args(["-cf", "-", "--format=mtree"]).arg(at))?;
+    Ok(out.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")).filter_map(|line| {
+        let mut words = line.split(|b| *b == b' ');
+        let name = unescape(words.next()?);
+        let words: Vec<_> = words.map(String::from_utf8_lossy).collect();
+        let get = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
+        let kind = match get("type=")? { "dir" => Kind::Dir, "link" => Kind::Symlink, "file" => Kind::File, _ => return None };
+        let mtime = get("time=").and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0);
+        let mode = get("mode=").and_then(|m| u32::from_str_radix(m, 8).ok()).unwrap_or(0);
+        Some(Entry { item: Item { path: clean(&name), kind, size: get("size=").and_then(|s| s.parse().ok()),
+            mtime: time(mtime), executable: mode & 0o100 != 0 }, name })
+    }).collect())
+}
+
+/// mtree writes special bytes as `\ooo`.
+fn unescape(s: &[u8]) -> OsString {
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < s.len() {
+        let octal = (s[i] == b'\\').then(|| s.get(i + 1..i + 4)).flatten()
+            .and_then(|o| u8::from_str_radix(std::str::from_utf8(o).ok()?, 8).ok());
+        out.push(octal.unwrap_or(s[i]));
+        i += if octal.is_some() { 4 } else { 1 };
+    }
+    OsString::from_vec(out)
+}
+
+/// A running extraction, shared between its worker thread and the UI.
+#[derive(Default)]
+pub struct Job {
+    permille: AtomicU32,
+    cancelled: AtomicBool,
+    child: Mutex<Option<Child>>,
+    started: Mutex<Option<Instant>>,
+    result: Mutex<Option<Result<(), String>>>,
+}
+
+impl Job {
+    pub fn fraction(&self) -> f64 {
+        self.permille.load(Relaxed) as f64 / 1000.0
+    }
+    pub fn eta(&self) -> Option<Duration> {
+        let elapsed = (*self.started.lock().unwrap())?.elapsed();
+        estimate(elapsed, self.fraction())
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+    pub fn result(&self) -> Option<Result<(), String>> {
+        self.result.lock().unwrap().clone()
+    }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+        if let Some(child) = &mut *self.child.lock().unwrap() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Extracts `entries` into the new directory `dest`; refuses an existing one, so nothing is ever
+    /// overwritten. Blocks until finished. On failure `dest` is removed.
+    pub fn extract(&self, archive: &Path, entries: &[Entry], dest: &Path) -> Result<(), String> {
+        *self.started.lock().unwrap() = Some(Instant::now());
+        let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
+        let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
+            let result = self.run(archive, entries, dest);
+            let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
+            if result.is_err() {
+                let _ = fs::remove_dir_all(dest);
+            }
+            result
+        });
+        *self.result.lock().unwrap() = Some(result.clone());
+        result
+    }
+
+    fn run(&self, archive: &Path, entries: &[Entry], dest: &Path) -> Result<(), String> {
+        let tar = is_tar(archive);
+        let mut list_path = dest.as_os_str().to_owned();
+        list_path.push(".list");
+        let list_path = PathBuf::from(list_path);
+        let mut list = Vec::new();
+        for e in entries {
+            for b in e.name.as_bytes() {
+                if tar && b"*?[]\\".contains(b) {
+                    list.push(b'\\');
+                }
+                list.push(*b);
+            }
+            list.push(if tar { 0 } else { b'\n' });
+        }
+        fs::write(&list_path, list).map_err(|e| e.to_string())?;
+        let mut arg = OsString::from(if tar { "" } else { "-i@" });
+        arg.push(&list_path);
+        let mut cmd = if tar {
+            let mut c = Command::new("bsdtar");
+            c.args(["-xf", "-", "--null", "-C"]).arg(dest).arg("-T").arg(arg).stdin(Stdio::piped()).stdout(Stdio::null());
+            c
+        } else {
+            let mut c = Command::new("7zz");
+            let mut out = OsString::from("-o");
+            out.push(dest);
+            c.args(["x", "-y", "-p", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"]).arg(out).arg(arg).arg("--").arg(archive)
+                .stdin(Stdio::null()).stdout(Stdio::piped());
+            c
+        };
+        let result = self.supervise(&mut cmd, archive);
+        let _ = fs::remove_file(list_path);
+        result
+    }
+
+    fn supervise(&self, cmd: &mut Command, archive: &Path) -> Result<(), String> {
+        let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+        let (stdin, stdout, mut stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take().unwrap());
+        *self.child.lock().unwrap() = Some(child);
+        if self.is_cancelled() {
+            self.cancel();
+        }
+        let errors = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text);
+            text
+        });
+        if let Some(stdin) = stdin {
+            self.feed(stdin, archive)?;
+        }
+        if let Some(stdout) = stdout {
+            self.watch(stdout);
+        }
+        let errors = errors.join().unwrap_or_default();
+        let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err(error_text(&errors)) }
+    }
+
+    /// Streams the archive to the tool: progress is the share of the archive consumed.
+    fn feed(&self, mut stdin: impl Write, archive: &Path) -> Result<(), String> {
+        let mut file = File::open(archive).map_err(|e| e.to_string())?;
+        let total = file.metadata().map_or(1, |m| m.len().max(1));
+        let (mut buf, mut done) = (vec![0; 256 * 1024], 0);
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(());
+            }
+            match stdin.write_all(&buf[..n]) {
+                Ok(()) => {}
+                // The tool stops reading at the end-of-archive marker, or failed and its exit status says why.
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+                Err(e) => return Err(e.to_string()),
+            }
+            done += n as u64;
+            self.permille.store((done * 1000 / total) as u32, Relaxed);
+        }
+    }
+
+    /// Reads 7zz's `-bsp1` output, where ` 42%` is redrawn with backspaces.
+    fn watch(&self, mut stdout: impl Read) {
+        let (mut buf, mut number) = ([0; 4096], 0);
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            for b in &buf[..n] {
+                match b {
+                    b'0'..=b'9' => number = (number * 10 + (b - b'0') as u32) % 1000,
+                    b'%' if number <= 100 => {
+                        self.permille.fetch_max(number * 10, Relaxed);
+                        number = 0;
+                    }
+                    _ => number = 0,
+                }
+            }
+        }
+    }
+}
+
+fn estimate(elapsed: Duration, fraction: f64) -> Option<Duration> {
+    (elapsed.as_secs() >= 1 && fraction > 0.0).then(|| elapsed.mul_f64((1.0 - fraction) / fraction))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eta() {
+        assert_eq!(estimate(Duration::from_secs(10), 0.25), Some(Duration::from_secs(30)));
+        assert_eq!(estimate(Duration::from_secs(10), 0.0), None);
+    }
+
+    #[test]
+    fn list_and_extract_selection() {
+        let tmp = std::env::temp_dir().join(format!("8zip-archive-{}", std::process::id()));
+        let src = tmp.join("src");
+        let odd = "top/sub dir/naïve [x] *.txt";
+        fs::create_dir_all(src.join("top/sub dir")).unwrap();
+        fs::write(src.join(odd), "odd").unwrap();
+        fs::write(src.join("top/other.txt"), "other").unwrap();
+        std::os::unix::fs::symlink("other.txt", src.join("top/link")).unwrap();
+        let sh = |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
+        sh("7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top");
+        for name in ["t.7z", "t.zip", "t.tar.gz"] {
+            let a = Archive::open(&tmp.join(name)).unwrap();
+            let names = |d: &str| a.children(Path::new(d)).iter().map(|i| i.path.clone()).collect::<Vec<_>>();
+            assert_eq!(names(""), [Path::new("top")], "{name}");
+            assert_eq!(names("top"), ["top/sub dir", "top/link", "top/other.txt"].map(PathBuf::from), "{name}");
+            let dest = tmp.join(format!("out-{name}"));
+            let job = Job::default();
+            job.extract(&a.path, &a.below(&["top/sub dir".into(), "top/link".into()]), &dest).unwrap();
+            assert_eq!(fs::read_to_string(dest.join(odd)).unwrap(), "odd", "{name}");
+            assert_eq!(fs::read_link(dest.join("top/link")).unwrap(), Path::new("other.txt"), "{name}");
+            assert!(!dest.join("top/other.txt").exists(), "{name}");
+            assert!(Job::default().extract(&a.path, &a.entries, &dest).is_err(), "existing destination");
+            assert!(dest.join(odd).exists(), "existing destination must be left alone");
+            assert!(job.fraction() > 0.9 || name != "t.tar.gz");
+        }
+        fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
+        assert!(Archive::open(&tmp.join("bad.zip")).is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}

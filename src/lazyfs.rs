@@ -1,0 +1,267 @@
+//! Read-only FUSE filesystem for drag-out: dragged entries exist immediately (names, sizes), while
+//! reading their contents blocks until the extraction started by the drop has finished.
+use fuser::*;
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    fs, io,
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
+
+const TTL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    File,
+    Dir,
+    /// The target is read from the extracted link: not every archive lists it.
+    Symlink,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub path: PathBuf,
+    pub kind: Kind,
+    /// `None` when the archive does not record it.
+    pub size: Option<u64>,
+    pub mtime: SystemTime,
+    pub executable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Phase {
+    /// Not dropped yet. Reads fail, so file managers sniffing types on hover neither hang nor extract.
+    Hover,
+    Extracting,
+    Ready,
+    Failed,
+}
+
+/// Contents of one drag, extracted into `data`.
+pub struct Payload {
+    phase: Mutex<Phase>,
+    changed: Condvar,
+    pub data: PathBuf,
+}
+
+impl Payload {
+    pub fn new(data: PathBuf) -> Arc<Self> {
+        Arc::new(Self { phase: Mutex::new(Phase::Hover), changed: Condvar::new(), data })
+    }
+    pub fn set(&self, phase: Phase) {
+        *self.phase.lock().unwrap() = phase;
+        self.changed.notify_all();
+    }
+    pub fn phase(&self) -> Phase {
+        *self.phase.lock().unwrap()
+    }
+    fn wait(&self) -> bool {
+        let guard = self.phase.lock().unwrap();
+        // The target can read before our main loop has seen the drop event.
+        let (guard, _) =
+            self.changed.wait_timeout_while(guard, Duration::from_millis(500), |p| *p == Phase::Hover).unwrap();
+        if *guard == Phase::Hover {
+            return false;
+        }
+        *self.changed.wait_while(guard, |p| *p == Phase::Extracting).unwrap() == Phase::Ready
+    }
+}
+
+struct Node {
+    item: Item,
+    children: BTreeMap<OsString, u64>,
+    payload: Option<Arc<Payload>>,
+}
+
+/// Nodes (inode = index + 1) and the time of the last request for file contents.
+#[derive(Clone)]
+struct Fs(Arc<Mutex<Vec<Node>>>, Arc<Mutex<Option<Instant>>>);
+
+fn dir_item(path: PathBuf) -> Item {
+    Item { path, kind: Kind::Dir, size: None, mtime: SystemTime::now(), executable: true }
+}
+
+impl Fs {
+    /// Answers with `read(extracted file)` once the payload is ready, without blocking the session thread.
+    fn serve(&self, ino: INodeNo, reply: ReplyData, read: impl FnOnce(&Path) -> io::Result<Vec<u8>> + Send + 'static) {
+        *self.1.lock().unwrap() = Some(Instant::now());
+        let found = self.0.lock().unwrap().get(ino.0 as usize - 1)
+            .and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
+        let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
+        let ready = payload.phase() == Phase::Ready;
+        let answer = move || match if payload.wait() { read(&payload.data.join(path)).ok() } else { None } {
+            Some(data) => reply.data(&data),
+            None => reply.error(Errno::EIO),
+        };
+        if ready { answer() } else { drop(std::thread::spawn(answer)) }
+    }
+
+    fn child(nodes: &mut Vec<Node>, parent: usize, name: &OsStr, item: Item, payload: &Arc<Payload>) -> usize {
+        if let Some(i) = nodes[parent].children.get(name) {
+            return *i as usize;
+        }
+        let i = nodes.len();
+        nodes.push(Node { item, children: BTreeMap::new(), payload: Some(payload.clone()) });
+        nodes[parent].children.insert(name.into(), i as u64);
+        i
+    }
+
+    fn add(&self, items: &[Item], payload: &Arc<Payload>) -> String {
+        let mut nodes = self.0.lock().unwrap();
+        let name = nodes.len().to_string();
+        let top = Self::child(&mut nodes, 0, name.as_ref(), dir_item(PathBuf::new()), payload);
+        for item in items {
+            if !item.path.components().all(|c| matches!(c, Component::Normal(_))) {
+                continue;
+            }
+            let (mut at, mut path) = (top, PathBuf::new());
+            for part in item.path.components() {
+                path.push(part);
+                let is_leaf = path == item.path;
+                let new = if is_leaf { item.clone() } else { dir_item(path.clone()) };
+                at = Self::child(&mut nodes, at, part.as_os_str(), new, payload);
+            }
+        }
+        name
+    }
+}
+
+fn attr(ino: u64, node: &Node) -> FileAttr {
+    let i = &node.item;
+    let real = match &node.payload {
+        Some(p) if i.kind == Kind::File && p.phase() == Phase::Ready => {
+            fs::symlink_metadata(p.data.join(&i.path)).ok().map(|m| m.len())
+        }
+        _ => None,
+    };
+    let size = real.or(i.size).unwrap_or(0);
+    let (uid, gid) = fs::metadata("/proc/self").map(|m| (m.uid(), m.gid())).unwrap_or_default();
+    let (kind, perm) = match i.kind {
+        Kind::File => (FileType::RegularFile, if i.executable { 0o755 } else { 0o644 }),
+        Kind::Dir => (FileType::Directory, 0o755),
+        Kind::Symlink => (FileType::Symlink, 0o777),
+    };
+    let t = i.mtime;
+    FileAttr { ino: INodeNo(ino + 1), size, blocks: size.div_ceil(512), atime: t, mtime: t, ctime: t, crtime: t,
+        kind, perm, nlink: 1, uid, gid, rdev: 0, blksize: 4096, flags: 0 }
+}
+
+impl Filesystem for Fs {
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let nodes = self.0.lock().unwrap();
+        match nodes.get(parent.0 as usize - 1).and_then(|n| n.children.get(name)) {
+            Some(i) => reply.entry(&TTL, &attr(*i, &nodes[*i as usize]), Generation(0)),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.0.lock().unwrap().get(ino.0 as usize - 1) {
+            Some(n) => reply.attr(&TTL, &attr(ino.0 - 1, n)),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        self.serve(ino, reply, |path| Ok(fs::read_link(path)?.into_os_string().into_encoded_bytes()));
+    }
+
+    fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
+        // Without a known size the kernel would stop reading at 0 bytes, direct I/O ignores it.
+        let sized = self.0.lock().unwrap().get(ino.0 as usize - 1).is_some_and(|n| n.item.size.is_some());
+        reply.opened(FileHandle(0), if sized { FopenFlags::empty() } else { FopenFlags::FOPEN_DIRECT_IO });
+    }
+
+    fn read(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, size: u32, _: OpenFlags,
+        _: Option<LockOwner>, reply: ReplyData) {
+        self.serve(ino, reply, move |path| {
+            let file = fs::OpenOptions::new().read(true).custom_flags(0o400000 /* O_NOFOLLOW */).open(path)?;
+            let (mut buf, mut n) = (vec![0; size as usize], 0);
+            while n < buf.len() {
+                match file.read_at(&mut buf[n..], offset + n as u64)? {
+                    0 => break,
+                    r => n += r,
+                }
+            }
+            buf.truncate(n);
+            Ok(buf)
+        });
+    }
+
+    fn readdir(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let nodes = self.0.lock().unwrap();
+        let Some(node) = nodes.get(ino.0 as usize - 1) else { return reply.error(Errno::ENOENT) };
+        let dots = [(ino.0, FileType::Directory, OsStr::new(".")), (ino.0, FileType::Directory, OsStr::new(".."))];
+        let children = node.children.iter()
+            .map(|(name, i)| (i + 1, attr(*i, &nodes[*i as usize]).kind, name.as_os_str()));
+        for (n, (ino, kind, name)) in dots.into_iter().chain(children).enumerate().skip(offset as usize) {
+            if reply.add(INodeNo(ino), n as u64 + 1, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+}
+
+pub struct LazyFs {
+    fs: Fs,
+    mountpoint: PathBuf,
+    _session: BackgroundSession,
+}
+
+impl LazyFs {
+    pub fn mount(mountpoint: &Path) -> io::Result<Self> {
+        fs::create_dir_all(mountpoint)?;
+        let root = Node { item: dir_item(PathBuf::new()), children: BTreeMap::new(), payload: None };
+        let fs = Fs(Arc::new(Mutex::new(vec![root])), Arc::default());
+        let mut config = Config::default();
+        config.mount_options = vec![MountOption::RO, MountOption::NoSuid, MountOption::NoDev, MountOption::FSName("8zip".into())];
+        let session = spawn_mount(fs.clone(), mountpoint, &config)?;
+        Ok(Self { fs, mountpoint: mountpoint.into(), _session: session })
+    }
+
+    /// Whether a drop target read from here recently, so is probably still copying.
+    pub fn in_use(&self) -> bool {
+        self.fs.1.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    }
+
+    /// Publishes `items` and returns the directory holding them.
+    pub fn publish(&self, items: &[Item], payload: &Arc<Payload>) -> PathBuf {
+        self.mountpoint.join(self.fs.add(items, payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contents_appear_after_the_drop() {
+        let tmp = std::env::temp_dir().join(format!("8zip-test-{}", std::process::id()));
+        let (data, mnt) = (tmp.join("data"), tmp.join("mnt"));
+        fs::create_dir_all(data.join("d")).unwrap();
+        let lazy = LazyFs::mount(&mnt).unwrap();
+        let payload = Payload::new(data.clone());
+        let file = |p: &str, size| Item { path: p.into(), kind: Kind::File, size, mtime: SystemTime::now(), executable: false };
+        let dir = lazy.publish(&[file("d/sized", Some(5)), file("unsized", None), file("../escape", Some(1))], &payload);
+
+        assert_eq!(fs::metadata(dir.join("d/sized")).unwrap().len(), 5);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(fs::read(dir.join("d/sized")).is_err(), "hover must not block or extract");
+
+        payload.set(Phase::Extracting);
+        let reader = std::thread::spawn({ let p = dir.join("d/sized"); move || fs::read(p).unwrap() });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!reader.is_finished());
+        fs::write(data.join("d/sized"), "hello").unwrap();
+        fs::write(data.join("unsized"), "unknown size").unwrap();
+        payload.set(Phase::Ready);
+        assert_eq!(reader.join().unwrap(), b"hello");
+        assert_eq!(fs::read(dir.join("unsized")).unwrap(), b"unknown size");
+        drop(lazy);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+}

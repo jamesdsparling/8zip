@@ -1,0 +1,345 @@
+use adw::prelude::*;
+use eightzip::{
+    archive::{Archive, Job},
+    lazyfs::{Item, Kind, LazyFs, Payload, Phase},
+};
+use gtk::{gdk, gio, glib};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    process::Command,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+const APP_ID: &str = "dev.eightzip.EightZip";
+
+/// The payload offered by the current drag and the archive paths it holds.
+type Dragged = Rc<RefCell<Option<(Arc<Payload>, Vec<PathBuf>)>>>;
+
+/// State shared by all windows. The application is single-instance, so it owns its mount and cache.
+struct Shared {
+    app: adw::Application,
+    mount: RefCell<Option<LazyFs>>,
+    drags: Cell<u32>,
+    running: Cell<u32>,
+}
+
+impl Shared {
+    fn cache() -> PathBuf {
+        glib::user_cache_dir().join("8zip/drag")
+    }
+
+    /// Mounts the drag filesystem, clearing what a crashed instance left behind.
+    fn mount(&self) -> Result<(), String> {
+        let point = glib::user_runtime_dir().join("8zip");
+        let _ = Command::new("fusermount3").args(["-uzq"]).arg(&point).output();
+        let _ = std::fs::remove_dir_all(Self::cache());
+        *self.mount.borrow_mut() = Some(LazyFs::mount(&point).map_err(|e| format!("Dragging out is unavailable: {e}"))?);
+        Ok(())
+    }
+
+    fn busy(&self) -> bool {
+        self.running.get() > 0 || self.mount.borrow().as_ref().is_some_and(LazyFs::in_use)
+    }
+
+    /// Keeps serving dropped files after the last window closes, until the target has finished copying.
+    fn linger(self: &Rc<Self>) {
+        if self.busy() {
+            let (shared, hold) = (self.clone(), RefCell::new(Some(self.app.hold())));
+            glib::timeout_add_seconds_local(1, move || {
+                if shared.busy() {
+                    return glib::ControlFlow::Continue;
+                }
+                hold.take();
+                glib::ControlFlow::Break
+            });
+        }
+    }
+}
+
+struct Window {
+    shared: Rc<Shared>,
+    window: adw::ApplicationWindow,
+    title: adw::WindowTitle,
+    toasts: adw::ToastOverlay,
+    stack: gtk::Stack,
+    items: gio::ListStore,
+    selection: gtk::MultiSelection,
+    jobs: gtk::Box,
+    up: gtk::Button,
+    extract: gtk::Button,
+    archive: RefCell<Option<Rc<Archive>>>,
+    dir: RefCell<PathBuf>,
+}
+
+fn item_of(object: Option<glib::Object>) -> Option<Item> {
+    Some(object?.downcast::<glib::BoxedAnyObject>().ok()?.borrow::<Item>().clone())
+}
+
+fn button(icon: &str, tooltip: &str) -> gtk::Button {
+    gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).build()
+}
+
+impl Window {
+    fn new(shared: &Rc<Shared>) -> Rc<Self> {
+        let items = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let selection = gtk::MultiSelection::new(Some(items.clone()));
+        let view = gtk::ColumnView::builder().model(&selection).build();
+        let (open, up, extract) = (button("document-open-symbolic", "Open Archive"), button("go-up-symbolic", "Parent Folder"),
+            gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build());
+        up.set_sensitive(false);
+        let title = adw::WindowTitle::new("8zip", "");
+        let header = adw::HeaderBar::builder().title_widget(&title).build();
+        header.pack_start(&open);
+        header.pack_start(&up);
+        header.pack_end(&extract);
+        let stack = gtk::Stack::new();
+        stack.add_named(&adw::StatusPage::builder().icon_name("package-x-generic-symbolic").title("Open an Archive")
+            .description("Drag files out of it into any application").build(), Some("empty"));
+        stack.add_named(&adw::Spinner::new(), Some("loading"));
+        stack.add_named(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build(), Some("list"));
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&stack));
+        let jobs = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let content = adw::ToolbarView::builder().content(&toasts).build();
+        content.add_top_bar(&header);
+        content.add_bottom_bar(&jobs);
+        let window = adw::ApplicationWindow::builder().application(&shared.app).title("8zip")
+            .default_width(800).default_height(560).content(&content).build();
+
+        let this = Rc::new(Self { shared: shared.clone(), window, title, toasts, stack, items, selection, jobs, up, extract,
+            archive: RefCell::default(), dir: RefCell::default() });
+        this.column(&view, "Name", true, |i| i.path.file_name().unwrap_or_default().to_string_lossy().into());
+        this.column(&view, "Size", false, |i| match (&i.kind, i.size) {
+            (Kind::File, Some(size)) => glib::format_size(size).into(),
+            _ => String::new(),
+        });
+        this.column(&view, "Modified", false, |i| {
+            let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            glib::DateTime::from_unix_local(unix).and_then(|t| t.format("%x %H:%M")).map_or(String::new(), Into::into)
+        });
+        let w = this.clone();
+        view.connect_activate(move |_, n| if let Some(i) = item_of(w.items.item(n)).filter(|i| i.kind == Kind::Dir) { w.show(i.path) });
+        let w = this.clone();
+        this.up.connect_clicked(move |_| {
+            let parent = w.dir.borrow().parent().map(Path::to_path_buf);
+            w.show(parent.unwrap_or_default());
+        });
+        let w = this.clone();
+        open.connect_clicked(move |_| {
+            let w = w.clone();
+            glib::spawn_future_local(async move {
+                if let Ok(file) = gtk::FileDialog::new().open_future(Some(&w.window)).await {
+                    w.open(file);
+                }
+            });
+        });
+        let w = this.clone();
+        this.extract.connect_clicked(move |_| {
+            let w = w.clone();
+            glib::spawn_future_local(async move {
+                let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
+                if let Some(parent) = dialog.select_folder_future(Some(&w.window)).await.ok().and_then(|f| f.path()) {
+                    w.extract_to(&parent);
+                }
+            });
+        });
+        let s = shared.clone();
+        this.window.connect_close_request(move |_| { s.linger(); glib::Propagation::Proceed });
+        this
+    }
+
+    fn column(self: &Rc<Self>, view: &gtk::ColumnView, title: &str, main: bool, text: fn(&Item) -> String) {
+        let factory = gtk::SignalListItemFactory::new();
+        let this = self.clone();
+        factory.connect_setup(move |_, cell| {
+            let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            if main {
+                row.append(&gtk::Image::new());
+            }
+            row.append(&gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build());
+            this.add_drag(&row, cell);
+            cell.set_child(Some(&row));
+        });
+        factory.connect_bind(move |_, cell| {
+            let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
+            let (Some(item), Some(row)) = (item_of(cell.item()), cell.child()) else { return };
+            if let Some(image) = row.first_child().and_downcast::<gtk::Image>() {
+                let mime = if item.kind == Kind::Dir { "inode/directory".into() } else { gio::content_type_guess(Some(&item.path), None::<&[u8]>).0 };
+                image.set_from_gicon(&gio::content_type_get_icon(&mime));
+            }
+            row.last_child().and_downcast::<gtk::Label>().unwrap().set_label(&text(&item));
+        });
+        view.append_column(&gtk::ColumnViewColumn::builder().title(title).factory(&factory).expand(main).resizable(true).build());
+    }
+
+    fn selected(&self) -> Vec<PathBuf> {
+        let set = self.selection.selection();
+        (0..set.size()).filter_map(|n| Some(item_of(self.items.item(set.nth(n as u32)))?.path)).collect()
+    }
+
+    fn add_drag(self: &Rc<Self>, widget: &gtk::Box, cell: &gtk::ListItem) {
+        let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
+        let dragged: Dragged = Rc::default();
+        let (this, cell, d) = (self.clone(), cell.downgrade(), dragged.clone());
+        source.connect_prepare(move |_, _, _| {
+            let cell = cell.upgrade()?;
+            if !cell.is_selected() {
+                this.selection.select_item(cell.position(), true);
+            }
+            let (archive, paths) = (this.archive.borrow().clone()?, this.selected());
+            let mount = this.shared.mount.borrow();
+            let n = this.shared.drags.replace(this.shared.drags.get() + 1);
+            let payload = Payload::new(Shared::cache().join(n.to_string()));
+            // Directories the archive only implies appear through their contents.
+            let items: Vec<Item> = archive.below(&paths).into_iter().map(|e| e.item).collect();
+            let dir = mount.as_ref()?.publish(&items, &payload);
+            let files: Vec<gio::File> = paths.iter().map(|p| gio::File::for_path(dir.join(p))).collect();
+            *d.borrow_mut() = Some((payload, paths));
+            Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()))
+        });
+        let this = self.clone();
+        source.connect_drag_begin(move |_, drag| {
+            let (this, dragged) = (this.clone(), dragged.clone());
+            drag.connect_drop_performed(move |_| {
+                let Some((payload, paths)) = dragged.take() else { return };
+                payload.set(Phase::Extracting);
+                let dest = payload.data.clone();
+                this.start(&paths, dest, move |ok| payload.set(if ok { Phase::Ready } else { Phase::Failed }));
+            });
+        });
+        widget.add_controller(source);
+    }
+
+    fn open(self: &Rc<Self>, file: gio::File) {
+        let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
+        self.stack.set_visible_child_name("loading");
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let opened = gio::spawn_blocking(move || Archive::open(&path)).await.unwrap_or_else(|_| Err("Could not read the archive".into()));
+            match opened {
+                Ok(archive) => {
+                    this.title.set_title(&archive.path.file_name().unwrap_or_default().to_string_lossy());
+                    this.extract.set_sensitive(true);
+                    *this.archive.borrow_mut() = Some(Rc::new(archive));
+                    this.show(PathBuf::new());
+                }
+                Err(e) => {
+                    this.stack.set_visible_child_name(if this.archive.borrow().is_some() { "list" } else { "empty" });
+                    this.toast(&e);
+                }
+            }
+        });
+    }
+
+    fn show(&self, dir: PathBuf) {
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let rows: Vec<_> = archive.children(&dir).into_iter().map(glib::BoxedAnyObject::new).collect();
+        self.items.splice(0, self.items.n_items(), &rows);
+        self.selection.unselect_all();
+        self.up.set_sensitive(!dir.as_os_str().is_empty());
+        self.title.set_subtitle(&format!("/{}", dir.display()));
+        *self.dir.borrow_mut() = dir;
+        self.stack.set_visible_child_name("list");
+    }
+
+    fn toast(&self, text: &str) {
+        self.toasts.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
+    }
+
+    /// Extracts the selection (or everything) into a new folder named after the archive.
+    fn extract_to(self: &Rc<Self>, parent: &Path) {
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(&*name, |s| s.0), |s| s.0);
+        let stem = if stem.is_empty() { "archive" } else { stem };
+        let dest = (1..).map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
+            .find(|p| p.symlink_metadata().is_err()).unwrap();
+        let (this, shown) = (self.clone(), dest.display().to_string());
+        self.start(&self.selected(), dest, move |ok| if ok { this.toast(&format!("Extracted to {shown}")) });
+    }
+
+    fn start(self: &Rc<Self>, paths: &[PathBuf], dest: PathBuf, done: impl Fn(bool) + 'static) {
+        let Some(archive) = self.archive.borrow().clone() else { return done(false) };
+        let (entries, path, job) = (archive.below(paths), archive.path.clone(), Arc::new(Job::default()));
+        let what = match paths {
+            [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            many => format!("{} items", many.len()),
+        };
+        let label = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+        let bar = gtk::ProgressBar::new();
+        let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).hexpand(true).build();
+        text.append(&label);
+        text.append(&bar);
+        let cancel = gtk::Button::builder().icon_name("process-stop-symbolic").tooltip_text("Cancel").css_classes(["flat"]).valign(gtk::Align::Center).build();
+        let row = gtk::Box::builder().spacing(12).margin_start(12).margin_end(12).margin_top(8).margin_bottom(8).build();
+        row.append(&text);
+        row.append(&cancel);
+        self.jobs.append(&row);
+        let j = job.clone();
+        cancel.connect_clicked(move |_| j.cancel());
+
+        self.shared.running.set(self.shared.running.get() + 1);
+        let worker = job.clone();
+        std::thread::spawn(move || worker.extract(&path, &entries, &dest));
+        let this = self.clone();
+        let update = move || {
+            if let Some(result) = job.result() {
+                this.jobs.remove(&row);
+                this.shared.running.set(this.shared.running.get() - 1);
+                if let Err(e) = &result && !job.is_cancelled() {
+                    this.toast(e);
+                }
+                done(result.is_ok());
+                return glib::ControlFlow::Break;
+            }
+            let left = job.eta().map_or("estimating time left".into(), |t| format!("{} left", duration(t)));
+            label.set_label(&format!("Extracting {what} — {:.0}%, {left}", job.fraction() * 100.0));
+            bar.set_fraction(job.fraction());
+            glib::ControlFlow::Continue
+        };
+        if update() == glib::ControlFlow::Continue {
+            glib::timeout_add_local(Duration::from_millis(100), update);
+        }
+    }
+}
+
+fn duration(t: Duration) -> String {
+    match t.as_secs() {
+        s @ 0..60 => format!("{} s", s + 1),
+        s @ 60..3600 => format!("{} min {} s", s / 60, s % 60),
+        s => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+fn main() -> glib::ExitCode {
+    let app = adw::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_OPEN);
+    let shared = Rc::new(Shared { app: app.clone(), mount: RefCell::default(), drags: Cell::default(), running: Cell::default() });
+    let s = shared.clone();
+    let error = Rc::new(RefCell::new(None));
+    let e = error.clone();
+    app.connect_startup(move |_| *e.borrow_mut() = s.mount().err());
+    let s = shared.clone();
+    let present = move |file: Option<&gio::File>| {
+        let w = Window::new(&s);
+        if let Some(e) = &*error.borrow() {
+            w.toast(e);
+        }
+        if let Some(file) = file {
+            w.open(file.clone());
+        }
+        w.window.present();
+    };
+    let p = present.clone();
+    app.connect_activate(move |_| p(None));
+    app.connect_open(move |_, files, _| files.iter().for_each(|f| present(Some(f))));
+    let code = app.run();
+    if shared.mount.take().is_some() {
+        let _ = std::fs::remove_dir_all(Shared::cache());
+    }
+    code
+}

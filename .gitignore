@@ -1,3 +1,6 @@
 /.worktrees/
 /.team/
 /.review/
+/refs/
+/target/
+/result
