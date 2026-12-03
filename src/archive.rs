@@ -42,9 +42,12 @@ fn is_tar(path: &Path) -> bool {
         || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
 }
 
-fn is_xz(path: &Path) -> bool {
-    let mut magic = [0; 6];
-    File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"\xfd7zXZ\0"
+/// Whether an xz file can be decompressed on several threads: its first block then states its sizes.
+fn is_threaded_xz(path: &Path) -> bool {
+    let mut head = [0; 14];
+    File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+        && head.starts_with(b"\xfd7zXZ\0")
+        && head[13] & 0xc0 == 0xc0
 }
 
 /// `./a//b` → `a/b`
@@ -349,7 +352,7 @@ impl Job {
         let fed = if !is_tar(archive) {
             send_password(stdin, password);
             Ok(())
-        } else if is_xz(archive) {
+        } else if is_threaded_xz(archive) {
             self.feed_xz(stdin, archive)
         } else {
             self.feed(stdin, archive)
@@ -445,7 +448,7 @@ mod tests {
         let sh =
             |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
         sh(
-            "7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top && bsdtar -cJf ../t.tar.xz top",
+            "7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top && bsdtar -cJf ../t.tar.xz --options xz:threads=2 top",
         );
         for name in ["t.7z", "t.zip", "t.tar.gz", "t.tar.xz"] {
             let a = Archive::open(&tmp.join(name), "").unwrap();
