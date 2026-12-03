@@ -19,7 +19,7 @@ const APP_ID: &str = "dev.eightzip.EightZip";
 const OPENED_IDLE: Duration = Duration::from_secs(60);
 
 /// Whether the default application for `mime` may run the file or install it, such as Wine or `appimage-run`.
-/// Scripts are text, which opens in an editor.
+/// Other scripts are text, which normally opens in an editor.
 fn may_run(mime: &str) -> bool {
     let is = |t: &&str| gio::content_type_is_a(mime, t);
     let programs = [
@@ -30,6 +30,9 @@ fn may_run(mime: &str) -> bool {
         "application/x-bat",
         "application/java-archive",
         "application/x-java-jnlp-file",
+        "text/vbscript",
+        "application/vnd.ms-htmlhelp",
+        "application/winhlp",
     ];
     is(&"application/x-executable") && !is(&"text/plain") || programs.iter().any(is)
 }
