@@ -1,7 +1,7 @@
 use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Job},
-    lazyfs::{Item, Kind, LazyFs, Payload, Phase},
+    lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase},
 };
 use gtk::{gdk, gio, glib};
 use std::{
@@ -248,12 +248,32 @@ impl Window {
             let (this, dragged) = (this.clone(), dragged.clone());
             drag.connect_drop_performed(move |_| {
                 let Some((payload, paths)) = dragged.take() else { return };
+                let Some(archive) = this.archive.borrow().clone() else { return payload.set(Phase::Failed) };
                 payload.set(Phase::Extracting);
-                let dest = payload.data.clone();
-                this.start(&paths, dest, move |ok| payload.set(if ok { Phase::Ready } else { Phase::Failed }));
+                glib::spawn_future_local(this.clone().serve_drop(archive, payload, paths));
             });
         });
         widget.add_controller(source);
+    }
+
+    /// Extracts dropped files, removes them once the target has stopped reading, and again if it returns to them.
+    async fn serve_drop(self: Rc<Self>, archive: Rc<Archive>, payload: Arc<Payload>, paths: Vec<PathBuf>) {
+        loop {
+            let p = payload.clone();
+            let done = move |ok| p.set(if ok { Phase::Ready } else { Phase::Failed });
+            self.start(&archive, &paths, payload.data.clone(), done);
+            loop {
+                glib::timeout_future_seconds(2).await;
+                let p = payload.clone();
+                if payload.phase() == Phase::Failed {
+                    return;
+                }
+                if gio::spawn_blocking(move || p.evict(IDLE)).await.unwrap_or(false) {
+                    break;
+                }
+            }
+            payload.wanted().await;
+        }
     }
 
     fn open(self: &Rc<Self>, file: gio::File) {
@@ -305,15 +325,14 @@ impl Window {
             .find(|p| p.symlink_metadata().is_err())
             .unwrap();
         let (this, shown) = (self.clone(), dest.display().to_string());
-        self.start(&self.selected(), dest, move |ok| {
+        self.start(&archive, &self.selected(), dest, move |ok| {
             if ok {
                 this.toast(&format!("Extracted to {shown}"))
             }
         });
     }
 
-    fn start(self: &Rc<Self>, paths: &[PathBuf], dest: PathBuf, done: impl Fn(bool) + 'static) {
-        let Some(archive) = self.archive.borrow().clone() else { return done(false) };
+    fn start(self: &Rc<Self>, archive: &Archive, paths: &[PathBuf], dest: PathBuf, done: impl Fn(bool) + 'static) {
         let (entries, path, job) = (archive.below(paths), archive.path.clone(), Arc::new(Job::default()));
         let what = match paths {
             [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),

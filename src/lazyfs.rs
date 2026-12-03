@@ -8,10 +8,13 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
+    task::{Poll, Waker},
     time::{Duration, Instant, SystemTime},
 };
 
 const TTL: Duration = Duration::from_secs(1);
+/// A drop target that has not read for this long has probably finished copying.
+pub const IDLE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -37,36 +40,93 @@ pub enum Phase {
     Hover,
     Extracting,
     Ready,
+    /// Extracted contents were removed after use. The next read asks for them again.
+    Evicted,
     Failed,
+}
+
+struct State {
+    phase: Phase,
+    /// Open files and running reads: contents stay while there are any.
+    users: u32,
+    used: Instant,
+    waker: Option<Waker>,
 }
 
 /// Contents of one drag, extracted into `data`.
 pub struct Payload {
-    phase: Mutex<Phase>,
+    state: Mutex<State>,
     changed: Condvar,
     pub data: PathBuf,
 }
 
 impl Payload {
     pub fn new(data: PathBuf) -> Arc<Self> {
-        Arc::new(Self { phase: Mutex::new(Phase::Hover), changed: Condvar::new(), data })
+        let state = State { phase: Phase::Hover, users: 0, used: Instant::now(), waker: None };
+        Arc::new(Self { state: Mutex::new(state), changed: Condvar::new(), data })
     }
     pub fn set(&self, phase: Phase) {
-        *self.phase.lock().unwrap() = phase;
+        let mut state = self.state.lock().unwrap();
+        (state.phase, state.used) = (phase, Instant::now());
         self.changed.notify_all();
     }
     pub fn phase(&self) -> Phase {
-        *self.phase.lock().unwrap()
+        self.state.lock().unwrap().phase
     }
+
+    /// Removes the extracted contents if the drop target has stopped using them. Returns whether it did.
+    pub fn evict(&self, idle: Duration) -> bool {
+        let old = self.data.with_extension("old");
+        {
+            let mut state = self.state.lock().unwrap();
+            let unused = state.phase == Phase::Ready && state.users == 0 && state.used.elapsed() >= idle;
+            // Renamed first: a new extraction needs the path free.
+            if !unused || fs::rename(&self.data, &old).is_err() {
+                return false;
+            }
+            state.phase = Phase::Evicted;
+        }
+        let _ = fs::remove_dir_all(old);
+        true
+    }
+
+    /// Resolves when evicted contents are read again. The phase is then `Extracting`.
+    pub async fn wanted(&self) {
+        std::future::poll_fn(|cx| {
+            let mut state = self.state.lock().unwrap();
+            if state.phase != Phase::Evicted {
+                return Poll::Ready(());
+            }
+            state.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+
+    fn acquire(&self) {
+        self.state.lock().unwrap().users += 1;
+    }
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.users -= 1;
+        state.used = Instant::now();
+    }
+
     fn wait(&self) -> bool {
-        let guard = self.phase.lock().unwrap();
+        let state = self.state.lock().unwrap();
         // The target can read before our main loop has seen the drop event.
-        let (guard, _) =
-            self.changed.wait_timeout_while(guard, Duration::from_millis(500), |p| *p == Phase::Hover).unwrap();
-        if *guard == Phase::Hover {
+        let (mut state, _) =
+            self.changed.wait_timeout_while(state, Duration::from_millis(500), |s| s.phase == Phase::Hover).unwrap();
+        if state.phase == Phase::Hover {
             return false;
         }
-        *self.changed.wait_while(guard, |p| *p == Phase::Extracting).unwrap() == Phase::Ready
+        if state.phase == Phase::Evicted {
+            state.phase = Phase::Extracting;
+            if let Some(waker) = state.waker.take() {
+                waker.wake();
+            }
+        }
+        self.changed.wait_while(state, |s| s.phase == Phase::Extracting).unwrap().phase == Phase::Ready
     }
 }
 
@@ -95,12 +155,21 @@ impl Fs {
             .get(ino.0 as usize - 1)
             .and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
+        payload.acquire();
         let ready = payload.phase() == Phase::Ready;
-        let answer = move || match if payload.wait() { read(&payload.data.join(path)).ok() } else { None } {
-            Some(data) => reply.data(&data),
-            None => reply.error(Errno::EIO),
+        let answer = move || {
+            let data = if payload.wait() { read(&payload.data.join(path)).ok() } else { None };
+            payload.release();
+            match data {
+                Some(data) => reply.data(&data),
+                None => reply.error(Errno::EIO),
+            }
         };
         if ready { answer() } else { drop(std::thread::spawn(answer)) }
+    }
+
+    fn payload(&self, ino: INodeNo) -> Option<Arc<Payload>> {
+        self.0.lock().unwrap().get(ino.0 as usize - 1)?.payload.clone()
     }
 
     fn child(nodes: &mut Vec<Node>, parent: usize, name: &OsStr, item: Item, payload: &Arc<Payload>) -> usize {
@@ -191,6 +260,9 @@ impl Filesystem for Fs {
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
         // Without a known size the kernel would stop reading at 0 bytes, direct I/O ignores it.
         let sized = self.0.lock().unwrap().get(ino.0 as usize - 1).is_some_and(|n| n.item.size.is_some());
+        if let Some(payload) = self.payload(ino) {
+            payload.acquire();
+        }
         reply.opened(FileHandle(0), if sized { FopenFlags::empty() } else { FopenFlags::FOPEN_DIRECT_IO });
     }
 
@@ -217,6 +289,22 @@ impl Filesystem for Fs {
             buf.truncate(n);
             Ok(buf)
         });
+    }
+
+    fn release(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        if let Some(payload) = self.payload(ino) {
+            payload.release();
+        }
+        reply.ok();
     }
 
     fn readdir(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, mut reply: ReplyDirectory) {
@@ -254,7 +342,7 @@ impl LazyFs {
 
     /// Whether a drop target read from here recently, so is probably still copying.
     pub fn in_use(&self) -> bool {
-        self.fs.1.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        self.fs.1.lock().unwrap().is_some_and(|t| t.elapsed() < IDLE)
     }
 
     /// Publishes `items` and returns the directory holding them.
@@ -300,6 +388,28 @@ mod tests {
         payload.set(Phase::Ready);
         assert_eq!(reader.join().unwrap(), b"hello");
         assert_eq!(fs::read(dir.join("unsized")).unwrap(), b"unknown size");
+
+        // Once nothing has the files open they are removed, and reading again asks for a new extraction.
+        let open = fs::File::open(dir.join("d/sized")).unwrap();
+        assert!(!payload.evict(Duration::ZERO), "still open");
+        drop(open);
+        // The kernel reports the close asynchronously.
+        let evicted = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            payload.evict(Duration::ZERO)
+        });
+        assert!(evicted && !data.exists());
+        let reader = std::thread::spawn({
+            let p = dir.join("d/sized");
+            move || fs::read(p).unwrap()
+        });
+        while payload.phase() != Phase::Extracting {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::create_dir_all(data.join("d")).unwrap();
+        fs::write(data.join("d/sized"), "again").unwrap();
+        payload.set(Phase::Ready);
+        assert_eq!(reader.join().unwrap(), b"again");
         drop(lazy);
         fs::remove_dir_all(tmp).unwrap();
     }
