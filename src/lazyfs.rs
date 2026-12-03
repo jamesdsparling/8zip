@@ -153,12 +153,35 @@ struct Node {
     item: Item,
     children: BTreeMap<OsString, u64>,
     payload: Option<Arc<Payload>>,
+    /// How many times a target has it open.
+    open: u32,
 }
 
 impl Node {
     /// Its size is only known once it is extracted.
     fn unsized_file(&self) -> bool {
         self.item.kind == Kind::File && self.item.size.is_none()
+    }
+
+    /// Whether `stat` must wait for the real size. Otherwise only reading does: `stat` alone must neither delay a
+    /// hovering target nor start an extraction.
+    fn size_pending(&self) -> bool {
+        self.unsized_file()
+            && self.payload.as_ref().is_some_and(|p| match p.phase() {
+                Phase::Ready => false,
+                Phase::Extracting | Phase::Failed => true,
+                Phase::Hover | Phase::Evicted => self.open > 0,
+            })
+    }
+
+    /// The attributes and how long the kernel may cache them. Remembers the size once it is known.
+    fn attr(&mut self, ino: u64) -> (Duration, FileAttr) {
+        if self.unsized_file()
+            && let Some(p) = self.payload.as_ref().filter(|p| p.phase() == Phase::Ready)
+        {
+            self.item.size = fs::symlink_metadata(p.data.join(&self.item.path)).ok().map(|m| m.len());
+        }
+        (if self.unsized_file() { Duration::ZERO } else { TTL }, attr(ino, self))
     }
 }
 
@@ -183,8 +206,11 @@ impl Fs {
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
         payload.acquire();
         let ready = payload.phase() == Phase::Ready;
+        let fs = self.clone();
         let answer = move || {
             let data = if payload.wait() { read(&payload.data.join(path)).ok() } else { None };
+            // Remembers the size before the contents can be removed.
+            fs.0.lock().unwrap()[ino.0 as usize - 1].attr(ino.0 - 1);
             payload.release();
             match data {
                 Some(data) => reply.data(&data),
@@ -203,7 +229,7 @@ impl Fs {
             return *i as usize;
         }
         let i = nodes.len();
-        nodes.push(Node { item, children: BTreeMap::new(), payload: Some(payload.clone()) });
+        nodes.push(Node { item, children: BTreeMap::new(), payload: Some(payload.clone()), open: 0 });
         nodes[parent].children.insert(name.into(), i as u64);
         i
     }
@@ -265,35 +291,40 @@ fn attr(ino: u64, node: &Node) -> FileAttr {
 
 impl Filesystem for Fs {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let nodes = self.0.lock().unwrap();
-        match nodes.get(parent.0 as usize - 1).and_then(|n| n.children.get(name)) {
+        let mut nodes = self.0.lock().unwrap();
+        match nodes.get(parent.0 as usize - 1).and_then(|n| n.children.get(name)).copied() {
             Some(i) => {
-                let node = &nodes[*i as usize];
-                // Never waits: GTK opens dragged files on our main thread. Not cached, so `stat` still asks `getattr`.
-                let ttl = if node.unsized_file() { Duration::ZERO } else { TTL };
-                reply.entry(&ttl, &attr(*i, node), Generation(0));
+                // Never waits: GTK opens dragged files on our main thread, which also ends the extraction.
+                let (ttl, attr) = nodes[i as usize].attr(i);
+                reply.entry(&ttl, &attr, Generation(0));
             }
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        let nodes = self.0.lock().unwrap();
-        let Some(node) = nodes.get(ino.0 as usize - 1) else { return reply.error(Errno::ENOENT) };
-        let Some(payload) = node.payload.clone().filter(|_| node.unsized_file()) else {
-            return reply.attr(&TTL, &attr(ino.0 - 1, node));
+        let i = ino.0 as usize - 1;
+        let mut nodes = self.0.lock().unwrap();
+        let Some(node) = nodes.get_mut(i) else { return reply.error(Errno::ENOENT) };
+        let Some(payload) = node.payload.clone().filter(|_| node.size_pending()) else {
+            let (ttl, attr) = node.attr(i as u64);
+            return reply.attr(&ttl, &attr);
         };
         drop(nodes);
         // The document portal re-exports our files with the size it sees here: 0 would make them empty.
+        *self.1.lock().unwrap() = Some(Instant::now());
         let fs = self.clone();
         payload.acquire();
-        let ready = payload.phase() == Phase::Ready;
-        let answer = move || {
+        std::thread::spawn(move || {
             payload.wait();
-            reply.attr(&Duration::ZERO, &attr(ino.0 - 1, &fs.0.lock().unwrap()[ino.0 as usize - 1]));
+            if payload.phase() == Phase::Failed {
+                reply.error(Errno::EIO);
+            } else {
+                let (ttl, attr) = fs.0.lock().unwrap()[i].attr(i as u64);
+                reply.attr(&ttl, &attr);
+            }
             payload.release();
-        };
-        if ready { answer() } else { drop(std::thread::spawn(answer)) }
+        });
     }
 
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
@@ -302,7 +333,10 @@ impl Filesystem for Fs {
 
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
         // Without a known size the kernel would stop reading at 0 bytes, direct I/O ignores it.
-        let sized = self.0.lock().unwrap().get(ino.0 as usize - 1).is_some_and(|n| n.item.size.is_some());
+        let sized = self.0.lock().unwrap().get_mut(ino.0 as usize - 1).is_some_and(|n| {
+            n.open += 1;
+            n.item.size.is_some()
+        });
         if let Some(payload) = self.payload(ino) {
             payload.acquire();
         }
@@ -345,6 +379,7 @@ impl Filesystem for Fs {
         reply: ReplyEmpty,
     ) {
         if let Some(payload) = self.payload(ino) {
+            self.0.lock().unwrap()[ino.0 as usize - 1].open -= 1;
             payload.release();
         }
         reply.ok();
@@ -374,7 +409,7 @@ pub struct LazyFs {
 impl LazyFs {
     pub fn mount(mountpoint: &Path) -> io::Result<Self> {
         fs::create_dir_all(mountpoint)?;
-        let root = Node { item: dir_item(PathBuf::new()), children: BTreeMap::new(), payload: None };
+        let root = Node { item: dir_item(PathBuf::new()), children: BTreeMap::new(), payload: None, open: 0 };
         let fs = Fs(Arc::new(Mutex::new(vec![root])), Arc::default());
         let mut config = Config::default();
         config.mount_options =
@@ -437,11 +472,16 @@ mod tests {
             mtime: SystemTime::now(),
             executable: false,
         };
-        let dir =
-            lazy.publish(&[file("d/sized", Some(5)), file("unsized", None), file("../escape", Some(1))], &payload);
+        let dir = lazy.publish(
+            &[file("d/sized", Some(5)), file("unsized", None), file("untouched", None), file("../escape", Some(1))],
+            &payload,
+        );
 
         assert_eq!(fs::metadata(dir.join("d/sized")).unwrap().len(), 5);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        let start = Instant::now();
+        (0..6).for_each(|_| assert_eq!(fs::metadata(dir.join("unsized")).unwrap().len(), 0));
+        assert!(start.elapsed() < Duration::from_millis(400), "hover must not delay `stat`");
         assert!(fs::read(dir.join("d/sized")).is_err(), "hover must not block or extract");
 
         payload.set(Phase::Extracting);
@@ -480,6 +520,10 @@ mod tests {
             payload.evict(Duration::ZERO)
         });
         assert!(evicted && !data.exists());
+        std::thread::sleep(TTL + Duration::from_millis(100));
+        assert_eq!(fs::metadata(dir.join("unsized")).unwrap().len(), 12, "the size is remembered");
+        assert_eq!(fs::metadata(dir.join("untouched")).unwrap().len(), 0);
+        assert_eq!(payload.phase(), Phase::Evicted, "`stat` must not extract again");
         let reader = std::thread::spawn({
             let p = dir.join("d/sized");
             move || fs::read(p).unwrap()
@@ -491,6 +535,11 @@ mod tests {
         fs::write(data.join("d/sized"), "again").unwrap();
         payload.set(Phase::Ready);
         assert_eq!(reader.join().unwrap(), b"again");
+
+        let failed = Payload::new(tmp.join("failed"));
+        let dir = lazy.publish(&[file("unsized", None)], &failed);
+        failed.set(Phase::Failed);
+        assert!(fs::metadata(dir.join("unsized")).is_err(), "a failed extraction is not an empty file");
         drop(lazy);
         fs::remove_dir_all(tmp).unwrap();
     }
