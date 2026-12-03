@@ -1,4 +1,4 @@
-"""Adds "Extract Here" to the context menu of archives in Nautilus. Loaded by nautilus-python."""
+"""Adds "Extract Here with 8zip" to the context menu of archives in Nautilus. Loaded by nautilus-python."""
 
 import gi
 
@@ -18,7 +18,7 @@ class EightZipMenu(GObject.GObject, Nautilus.MenuProvider):
     def get_file_items(self, files):
         if not files or not all(map(supported, files)):
             return []
-        item = Nautilus.MenuItem(name="EightZip::extract-here", label="Extract Here")
+        item = Nautilus.MenuItem(name="EightZip::extract-here", label="Extract Here with 8zip")
         item.connect("activate", self.extract, [f.get_location() for f in files])
         return [item]
 
