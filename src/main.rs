@@ -336,7 +336,7 @@ impl Window {
         let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let dropped = version();
         loop {
-            let ok = self.extract(&archive, &paths, &payload.data).await;
+            let ok = self.extract(&archive, &paths, || payload.data.clone()).await.is_some();
             payload.set(if ok { Phase::Ready } else { Phase::Failed });
             loop {
                 glib::timeout_future_seconds(2).await;
@@ -417,15 +417,17 @@ impl Window {
         let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(&*name, |s| s.0), |s| s.0);
         let stem = if stem.is_empty() { "archive" } else { stem };
-        let dest = (1..)
-            .map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
-            .find(|p| p.symlink_metadata().is_err())
-            .unwrap();
-        let extracted = self.extract(&archive, &self.selected(), &dest).await;
-        if extracted {
+        let free = || {
+            (1..)
+                .map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
+                .find(|p| p.symlink_metadata().is_err())
+                .unwrap()
+        };
+        let dest = self.extract(&archive, &self.selected(), free).await;
+        if let Some(dest) = &dest {
             self.toast(&format!("Extracted to {}", dest.display()));
         }
-        extracted
+        dest.is_some()
     }
 
     /// Asks for the password of the archive at `path`. `None` when cancelled or the window is closed.
@@ -453,9 +455,9 @@ impl Window {
         (dialog.choose_future(Some(&self.window)).await == "unlock").then(|| entry.text().into())
     }
 
-    /// Extracts `paths` (everything when empty) into the new directory `dest`, asking for a password when one is
-    /// needed. Returns whether it succeeded.
-    async fn extract(&self, archive: &Archive, paths: &[PathBuf], dest: &Path) -> bool {
+    /// Extracts `paths` (everything when empty) into the new directory `dest` names, asking for a password when one is
+    /// needed. `dest` is called after the prompt, as a name may be taken meanwhile. Returns the directory on success.
+    async fn extract(&self, archive: &Archive, paths: &[PathBuf], dest: impl Fn() -> PathBuf) -> Option<PathBuf> {
         let encrypted = archive.below(paths).iter().any(|e| e.encrypted);
         let mut password = archive.password.borrow().clone();
         let mut wrong = false;
@@ -463,20 +465,21 @@ impl Window {
             if wrong || encrypted && password.is_empty() {
                 match self.ask_password(&archive.path, wrong).await {
                     Some(p) => password = p,
-                    None => return false,
+                    None => return None,
                 }
             }
-            match self.run(archive, paths, dest, &password).await {
+            let dest = dest();
+            match self.run(archive, paths, &dest, &password).await {
                 Ok(()) => {
                     *archive.password.borrow_mut() = password;
-                    return true;
+                    return Some(dest);
                 }
                 Err(Some(e)) if e == WRONG_PASSWORD => wrong = true,
                 Err(e) => {
                     if let Some(e) = e {
                         self.toast(&e);
                     }
-                    return false;
+                    return None;
                 }
             }
         }
