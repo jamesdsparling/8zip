@@ -155,6 +155,13 @@ struct Node {
     payload: Option<Arc<Payload>>,
 }
 
+impl Node {
+    /// Its size is only known once it is extracted.
+    fn unsized_file(&self) -> bool {
+        self.item.kind == Kind::File && self.item.size.is_none()
+    }
+}
+
 /// Nodes (inode = index + 1) and the time of the last request for file contents.
 #[derive(Clone)]
 struct Fs(Arc<Mutex<Vec<Node>>>, Arc<Mutex<Option<Instant>>>);
@@ -260,16 +267,33 @@ impl Filesystem for Fs {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let nodes = self.0.lock().unwrap();
         match nodes.get(parent.0 as usize - 1).and_then(|n| n.children.get(name)) {
-            Some(i) => reply.entry(&TTL, &attr(*i, &nodes[*i as usize]), Generation(0)),
+            Some(i) => {
+                let node = &nodes[*i as usize];
+                // Never waits: GTK opens dragged files on our main thread. Not cached, so `stat` still asks `getattr`.
+                let ttl = if node.unsized_file() { Duration::ZERO } else { TTL };
+                reply.entry(&ttl, &attr(*i, node), Generation(0));
+            }
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        match self.0.lock().unwrap().get(ino.0 as usize - 1) {
-            Some(n) => reply.attr(&TTL, &attr(ino.0 - 1, n)),
-            None => reply.error(Errno::ENOENT),
-        }
+        let nodes = self.0.lock().unwrap();
+        let Some(node) = nodes.get(ino.0 as usize - 1) else { return reply.error(Errno::ENOENT) };
+        let Some(payload) = node.payload.clone().filter(|_| node.unsized_file()) else {
+            return reply.attr(&TTL, &attr(ino.0 - 1, node));
+        };
+        drop(nodes);
+        // The document portal re-exports our files with the size it sees here: 0 would make them empty.
+        let fs = self.clone();
+        payload.acquire();
+        let ready = payload.phase() == Phase::Ready;
+        let answer = move || {
+            payload.wait();
+            reply.attr(&Duration::ZERO, &attr(ino.0 - 1, &fs.0.lock().unwrap()[ino.0 as usize - 1]));
+            payload.release();
+        };
+        if ready { answer() } else { drop(std::thread::spawn(answer)) }
     }
 
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
@@ -425,12 +449,25 @@ mod tests {
             let p = dir.join("d/sized");
             move || fs::read(p).unwrap()
         });
+        let size = std::thread::spawn({
+            let p = dir.join("unsized");
+            move || fs::metadata(p).unwrap().len()
+        });
         std::thread::sleep(Duration::from_millis(200));
-        assert!(!reader.is_finished());
+        assert!(!reader.is_finished() && !size.is_finished());
+        // GTK does this on the main thread, which also ends the extraction.
+        let opened = std::thread::spawn({
+            let p = dir.join("unsized");
+            move || fs::OpenOptions::new().read(true).custom_flags(0o10000000 /* O_PATH */).open(p).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(opened.is_finished(), "opening must not wait for the extraction");
+        drop(opened.join().unwrap());
         fs::write(data.join("d/sized"), "hello").unwrap();
         fs::write(data.join("unsized"), "unknown size").unwrap();
         payload.set(Phase::Ready);
         assert_eq!(reader.join().unwrap(), b"hello");
+        assert_eq!(size.join().unwrap(), 12);
         assert_eq!(fs::read(dir.join("unsized")).unwrap(), b"unknown size");
 
         // Once nothing has the files open they are removed, and reading again asks for a new extraction.
