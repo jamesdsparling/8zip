@@ -39,7 +39,7 @@
         };
         # Headless compositor and the drop targets used by tools/e2e.
         e2e = pkgs.mkShell {
-          packages = with pkgs; [ sway grim jq dbus nautilus thunar nemo kdePackages.dolphin adwaita-icon-theme ] ++ backends;
+          packages = with pkgs; [ sway grim jq dbus bubblewrap nautilus thunar nemo kdePackages.dolphin adwaita-icon-theme ] ++ backends;
         };
       };
     };

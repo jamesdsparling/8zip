@@ -17,5 +17,6 @@ t() { # name, file manager, archive
 pids=()
 for fm in nautilus thunar nemo; do for a in t.7z t.zip t.tar.gz; do t "$fm-$a" "$fm" "$a" & pids+=($!); done; done
 AFTER_DROP='swaymsg "[app_id=dev.eightzip.EightZip] kill"' t close-after-drop nautilus t.tar.gz & pids+=($!)
+SANDBOX=1 t sandboxed nautilus t.7z & pids+=($!)
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 exit $fail
