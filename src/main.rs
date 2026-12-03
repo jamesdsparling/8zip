@@ -1,6 +1,6 @@
 use adw::prelude::*;
 use eightzip::{
-    archive::{Archive, Job},
+    archive::{Archive, Job, WRONG_PASSWORD},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
 };
 use gtk::{gdk, gio, glib};
@@ -261,9 +261,8 @@ impl Window {
         let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let dropped = version();
         loop {
-            let p = payload.clone();
-            let done = move |ok| p.set(if ok { Phase::Ready } else { Phase::Failed });
-            self.start(&archive, &paths, payload.data.clone(), done);
+            let ok = self.extract(&archive, &paths, &payload.data).await;
+            payload.set(if ok { Phase::Ready } else { Phase::Failed });
             loop {
                 glib::timeout_future_seconds(2).await;
                 let p = payload.clone();
@@ -287,9 +286,20 @@ impl Window {
         self.stack.set_visible_child_name("loading");
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let opened = gio::spawn_blocking(move || Archive::open(&path))
-                .await
-                .unwrap_or_else(|_| Err("Could not read the archive".into()));
+            let mut password = String::new();
+            let opened = loop {
+                let (p, pw) = (path.clone(), password.clone());
+                let opened = gio::spawn_blocking(move || Archive::open(&p, &pw))
+                    .await
+                    .unwrap_or_else(|_| Err("Could not read the archive".into()));
+                if !opened.as_ref().is_err_and(|e| e == WRONG_PASSWORD) {
+                    break opened.map_err(Some);
+                }
+                match this.ask_password(&path, !password.is_empty()).await {
+                    Some(p) => password = p,
+                    None => break Err(None),
+                }
+            };
             match opened {
                 Ok(archive) => {
                     this.title.set_title(&archive.path.file_name().unwrap_or_default().to_string_lossy());
@@ -299,7 +309,9 @@ impl Window {
                 }
                 Err(e) => {
                     this.stack.set_visible_child_name(if this.archive.borrow().is_some() { "list" } else { "empty" });
-                    this.toast(&e);
+                    if let Some(e) = e {
+                        this.toast(&e);
+                    }
                 }
             }
         });
@@ -330,15 +342,73 @@ impl Window {
             .map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
             .find(|p| p.symlink_metadata().is_err())
             .unwrap();
-        let (this, shown) = (self.clone(), dest.display().to_string());
-        self.start(&archive, &self.selected(), dest, move |ok| {
-            if ok {
-                this.toast(&format!("Extracted to {shown}"))
+        let (this, paths) = (self.clone(), self.selected());
+        glib::spawn_future_local(async move {
+            if this.extract(&archive, &paths, &dest).await {
+                this.toast(&format!("Extracted to {}", dest.display()));
             }
         });
     }
 
-    fn start(self: &Rc<Self>, archive: &Archive, paths: &[PathBuf], dest: PathBuf, done: impl Fn(bool) + 'static) {
+    /// Asks for the password of the archive at `path`. `None` when cancelled.
+    async fn ask_password(&self, path: &Path, wrong: bool) -> Option<String> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let body = if wrong {
+            format!("The password is wrong, or “{name}” is damaged.")
+        } else {
+            format!("“{name}” is encrypted.")
+        };
+        let entry = gtk::PasswordEntry::builder().show_peek_icon(true).activates_default(true).build();
+        let dialog = adw::AlertDialog::builder()
+            .heading("Enter Password")
+            .body(body)
+            .extra_child(&entry)
+            .close_response("cancel")
+            .default_response("unlock")
+            .focus_widget(&entry)
+            .build();
+        dialog.add_responses(&[("cancel", "_Cancel"), ("unlock", "_Unlock")]);
+        dialog.set_response_appearance("unlock", adw::ResponseAppearance::Suggested);
+        (dialog.choose_future(Some(&self.window)).await == "unlock").then(|| entry.text().into())
+    }
+
+    /// Extracts `paths` (everything when empty) into the new directory `dest`, asking for a password when one is
+    /// needed. Returns whether it succeeded.
+    async fn extract(&self, archive: &Archive, paths: &[PathBuf], dest: &Path) -> bool {
+        let encrypted = archive.below(paths).iter().any(|e| e.encrypted);
+        let mut password = archive.password.borrow().clone();
+        let mut wrong = false;
+        loop {
+            if wrong || encrypted && password.is_empty() {
+                match self.ask_password(&archive.path, wrong).await {
+                    Some(p) => password = p,
+                    None => return false,
+                }
+            }
+            match self.run(archive, paths, dest, &password).await {
+                Ok(()) => {
+                    *archive.password.borrow_mut() = password;
+                    return true;
+                }
+                Err(Some(e)) if e == WRONG_PASSWORD => wrong = true,
+                Err(e) => {
+                    if let Some(e) = e {
+                        self.toast(&e);
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Runs one extraction and shows its progress. The error is `None` when cancelled.
+    async fn run(
+        &self,
+        archive: &Archive,
+        paths: &[PathBuf],
+        dest: &Path,
+        password: &str,
+    ) -> Result<(), Option<String>> {
         let (entries, path, job) = (archive.below(paths), archive.path.clone(), Arc::new(Job::default()));
         let what = match paths {
             [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -365,29 +435,20 @@ impl Window {
         cancel.connect_clicked(move |_| j.cancel());
 
         self.shared.running.set(self.shared.running.get() + 1);
-        let worker = job.clone();
-        std::thread::spawn(move || worker.extract(&path, &entries, &dest));
-        let this = self.clone();
-        let update = move || {
+        let (worker, dest, password) = (job.clone(), dest.to_owned(), password.to_owned());
+        std::thread::spawn(move || worker.extract(&path, &entries, &dest, &password));
+        let result = loop {
             if let Some(result) = job.result() {
-                this.jobs.remove(&row);
-                this.shared.running.set(this.shared.running.get() - 1);
-                if let Err(e) = &result
-                    && !job.is_cancelled()
-                {
-                    this.toast(e);
-                }
-                done(result.is_ok());
-                return glib::ControlFlow::Break;
+                break result;
             }
             let left = job.eta().map_or("estimating time left".into(), |t| format!("{} left", duration(t)));
             label.set_label(&format!("Extracting {what} — {:.0}%, {left}", job.fraction() * 100.0));
             bar.set_fraction(job.fraction());
-            glib::ControlFlow::Continue
+            glib::timeout_future(Duration::from_millis(100)).await;
         };
-        if update() == glib::ControlFlow::Continue {
-            glib::timeout_add_local(Duration::from_millis(100), update);
-        }
+        self.jobs.remove(&row);
+        self.shared.running.set(self.shared.running.get() - 1);
+        result.map_err(|e| (!job.is_cancelled()).then_some(e))
     }
 }
 

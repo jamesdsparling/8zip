@@ -1,6 +1,7 @@
 //! Listing and extraction through external tools: `bsdtar` for tar archives, `7zz` for everything else.
 use crate::lazyfs::{Item, Kind};
 use std::{
+    cell::RefCell,
     ffi::OsString,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
@@ -14,16 +15,22 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// The error when a password is missing or wrong. A damaged encrypted archive can look the same.
+pub const WRONG_PASSWORD: &str = "Wrong password";
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     /// Name exactly as stored, used to select it for extraction.
     pub name: OsString,
+    pub encrypted: bool,
     pub item: Item,
 }
 
 pub struct Archive {
     pub path: PathBuf,
     pub entries: Vec<Entry>,
+    /// The last password that worked, or empty.
+    pub password: RefCell<String>,
 }
 
 fn is_tar(path: &Path) -> bool {
@@ -39,11 +46,12 @@ fn clean(name: &OsString) -> PathBuf {
 }
 
 impl Archive {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// `password` is only needed when the file names are encrypted too.
+    pub fn open(path: &Path, password: &str) -> Result<Self, String> {
         let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-        let mut entries = if is_tar(&path) { list_tar(&path) } else { list_7z(&path) }?;
+        let mut entries = if is_tar(&path) { list_tar(&path) } else { list_7z(&path, password) }?;
         entries.retain(|e| !e.item.path.as_os_str().is_empty());
-        Ok(Self { path, entries })
+        Ok(Self { path, entries, password: RefCell::new(password.into()) })
     }
 
     /// Entries that are `selection` or below it; all entries when empty.
@@ -76,20 +84,36 @@ impl Archive {
     }
 }
 
-fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+fn run(cmd: &mut Command, password: &str) -> Result<Vec<u8>, String> {
+    let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    send_password(child.stdin.take().unwrap(), password);
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if out.status.success() { Ok(out.stdout) } else { Err(error_text(&out.stderr)) }
+}
+
+/// `7zz` reads the password from stdin when it needs one. As an argument, other users could see it.
+fn send_password(mut stdin: impl Write, password: &str) {
+    // Fails when the tool exits without reading it.
+    let _ = writeln!(stdin, "{password}");
 }
 
 fn error_text(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    let wrong_password = |l: &str| {
+        l.starts_with("ERROR: Wrong password : ")
+            || l.starts_with("ERROR: ") && l.contains(" in encrypted file. Wrong password? : ")
+            || l.ends_with("Cannot open encrypted archive. Wrong password?")
+    };
+    if text.lines().any(wrong_password) {
+        return WRONG_PASSWORD.into();
+    }
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(5).collect();
     if lines.is_empty() { "The archive tool failed".into() } else { lines.join("\n") }
 }
 
-fn list_7z(path: &Path) -> Result<Vec<Entry>, String> {
-    // An empty password makes encrypted headers an error instead of a prompt.
-    let out = run(Command::new("7zz").args(["l", "-slt", "-ba", "-sccUTF-8", "-p", "--"]).arg(path))?;
+fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
+    let out = run(Command::new("7zz").args(["l", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
     let text = String::from_utf8_lossy(&out).replace('\r', "");
     Ok(text
         .split("\n\n")
@@ -120,6 +144,7 @@ fn list_7z(path: &Path) -> Result<Vec<Entry>, String> {
                     mtime: time(mtime),
                     executable: mode.contains('x'),
                 },
+                encrypted: get("Encrypted") == Some("+"),
                 name,
             })
         })
@@ -133,7 +158,7 @@ fn time(unix: i64) -> SystemTime {
 fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     let mut at = OsString::from("@");
     at.push(path);
-    let out = run(Command::new("bsdtar").args(["-cf", "-", "--format=mtree"]).arg(at))?;
+    let out = run(Command::new("bsdtar").args(["-cf", "-", "--format=mtree"]).arg(at), "")?;
     Ok(out
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
@@ -158,6 +183,7 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
                     mtime: time(mtime),
                     executable: mode & 0o100 != 0,
                 },
+                encrypted: false,
                 name,
             })
         })
@@ -211,11 +237,11 @@ impl Job {
 
     /// Extracts `entries` into the new directory `dest`; refuses an existing one, so nothing is ever
     /// overwritten. Blocks until finished. On failure `dest` is removed.
-    pub fn extract(&self, archive: &Path, entries: &[Entry], dest: &Path) -> Result<(), String> {
+    pub fn extract(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
         *self.started.lock().unwrap() = Some(Instant::now());
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
         let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
-            let result = self.run(archive, entries, dest);
+            let result = self.run(archive, entries, dest, password);
             let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
             if result.is_err() {
                 let _ = fs::remove_dir_all(dest);
@@ -226,7 +252,7 @@ impl Job {
         result
     }
 
-    fn run(&self, archive: &Path, entries: &[Entry], dest: &Path) -> Result<(), String> {
+    fn run(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list_path = dest.as_os_str().to_owned();
         list_path.push(".list");
@@ -257,23 +283,24 @@ impl Job {
             let mut c = Command::new("7zz");
             let mut out = OsString::from("-o");
             out.push(dest);
-            c.args(["x", "-y", "-p", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"])
+            c.args(["x", "-y", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"])
                 .arg(out)
                 .arg(arg)
                 .arg("--")
                 .arg(archive)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped());
             c
         };
-        let result = self.supervise(&mut cmd, archive);
+        let result = self.supervise(&mut cmd, archive, password);
         let _ = fs::remove_file(list_path);
         result
     }
 
-    fn supervise(&self, cmd: &mut Command, archive: &Path) -> Result<(), String> {
+    fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str) -> Result<(), String> {
         let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-        let (stdin, stdout, mut stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take().unwrap());
+        let (stdin, stdout, mut stderr) =
+            (child.stdin.take().unwrap(), child.stdout.take(), child.stderr.take().unwrap());
         *self.child.lock().unwrap() = Some(child);
         if self.is_cancelled() {
             self.cancel();
@@ -283,8 +310,10 @@ impl Job {
             let _ = stderr.read_to_end(&mut text);
             text
         });
-        if let Some(stdin) = stdin {
+        if is_tar(archive) {
             self.feed(stdin, archive)?;
+        } else {
+            send_password(stdin, password);
         }
         if let Some(stdout) = stdout {
             self.watch(stdout);
@@ -360,22 +389,53 @@ mod tests {
             |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
         sh("7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top");
         for name in ["t.7z", "t.zip", "t.tar.gz"] {
-            let a = Archive::open(&tmp.join(name)).unwrap();
+            let a = Archive::open(&tmp.join(name), "").unwrap();
             let names = |d: &str| a.children(Path::new(d)).iter().map(|i| i.path.clone()).collect::<Vec<_>>();
             assert_eq!(names(""), [Path::new("top")], "{name}");
             assert_eq!(names("top"), ["top/sub dir", "top/link", "top/other.txt"].map(PathBuf::from), "{name}");
             let dest = tmp.join(format!("out-{name}"));
             let job = Job::default();
-            job.extract(&a.path, &a.below(&["top/sub dir".into(), "top/link".into()]), &dest).unwrap();
+            job.extract(&a.path, &a.below(&["top/sub dir".into(), "top/link".into()]), &dest, "").unwrap();
             assert_eq!(fs::read_to_string(dest.join(odd)).unwrap(), "odd", "{name}");
             assert_eq!(fs::read_link(dest.join("top/link")).unwrap(), Path::new("other.txt"), "{name}");
             assert!(!dest.join("top/other.txt").exists(), "{name}");
-            assert!(Job::default().extract(&a.path, &a.entries, &dest).is_err(), "existing destination");
+            assert!(Job::default().extract(&a.path, &a.entries, &dest, "").is_err(), "existing destination");
             assert!(dest.join(odd).exists(), "existing destination must be left alone");
             assert!(job.fraction() > 0.9 || name != "t.tar.gz");
         }
         fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
-        assert!(Archive::open(&tmp.join("bad.zip")).is_err());
+        assert!(Archive::open(&tmp.join("bad.zip"), "").is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn encrypted() {
+        let tmp = std::env::temp_dir().join(format!("8zip-encrypted-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("a.txt"), "secret text").unwrap();
+        for (name, password, options) in
+            [("data.7z", "pässwörd €", "-mhe=off"), ("names.7z", "pässwörd €", "-mhe=on"), ("t.zip", "a b", "-tzip")]
+        {
+            let mut add = Command::new("7zz");
+            add.args(["a", "-bso0", options, &format!("-p{password}"), name, "a.txt"]).current_dir(&tmp);
+            assert!(add.status().unwrap().success());
+            let path = tmp.join(name);
+            if name == "names.7z" {
+                for wrong in ["", "wrong"] {
+                    assert_eq!(Archive::open(&path, wrong).err().as_deref(), Some(WRONG_PASSWORD));
+                }
+            }
+            let a = Archive::open(&path, if name == "names.7z" { password } else { "" }).unwrap();
+            assert!(a.entries.len() == 1 && a.entries[0].encrypted, "{name}");
+            let dest = tmp.join("out").join(name);
+            for wrong in ["", "wrong"] {
+                let result = Job::default().extract(&a.path, &a.entries, &dest, wrong);
+                assert_eq!(result.err().as_deref(), Some(WRONG_PASSWORD), "{name}");
+                assert!(!dest.exists());
+            }
+            Job::default().extract(&a.path, &a.entries, &dest, password).unwrap();
+            assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "secret text", "{name}");
+        }
         fs::remove_dir_all(tmp).unwrap();
     }
 }
