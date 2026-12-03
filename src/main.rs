@@ -314,7 +314,7 @@ impl Window {
         };
         if info.content_type().is_none_or(|t| may_run(&t)) {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            return self.toast(&format!("“{name}” is a program, so it is not opened from the archive"));
+            return self.toast(&format!("“{name}” is a program: extract it first to open it"));
         }
         let launcher = gtk::FileLauncher::new(Some(&file));
         if let Err(e) = launcher.launch_future(Some(&self.window)).await
