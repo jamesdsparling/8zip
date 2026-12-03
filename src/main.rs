@@ -1,7 +1,7 @@
 use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Job},
-    lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase},
+    lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
 };
 use gtk::{gdk, gio, glib};
 use std::{
@@ -35,7 +35,7 @@ impl Shared {
     fn mount(&self) -> Result<(), String> {
         let point = glib::user_runtime_dir().join("8zip");
         let _ = Command::new("fusermount3").args(["-uzq"]).arg(&point).output();
-        let _ = std::fs::remove_dir_all(Self::cache());
+        let _ = remove_tree(&Self::cache());
         *self.mount.borrow_mut() =
             Some(LazyFs::mount(&point).map_err(|e| format!("Dragging out is unavailable: {e}"))?);
         Ok(())
@@ -258,6 +258,8 @@ impl Window {
 
     /// Extracts dropped files, removes them once the target has stopped reading, and again if it returns to them.
     async fn serve_drop(self: Rc<Self>, archive: Rc<Archive>, payload: Arc<Payload>, paths: Vec<PathBuf>) {
+        let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
+        let dropped = version();
         loop {
             let p = payload.clone();
             let done = move |ok| p.set(if ok { Phase::Ready } else { Phase::Failed });
@@ -273,6 +275,10 @@ impl Window {
                 }
             }
             payload.wanted().await;
+            // The target was told the old names and sizes: other contents would be cut off.
+            if version() != dropped {
+                return payload.set(Phase::Failed);
+            }
         }
     }
 
@@ -421,7 +427,7 @@ fn main() -> glib::ExitCode {
     app.connect_open(move |_, files, _| files.iter().for_each(|f| present(Some(f))));
     let code = app.run();
     if shared.mount.take().is_some() {
-        let _ = std::fs::remove_dir_all(Shared::cache());
+        let _ = remove_tree(&Shared::cache());
     }
     code
 }

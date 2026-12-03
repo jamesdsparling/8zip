@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs, io,
-    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     task::{Poll, Waker},
@@ -15,6 +15,25 @@ use std::{
 const TTL: Duration = Duration::from_secs(1);
 /// A drop target that has not read for this long has probably finished copying.
 pub const IDLE: Duration = Duration::from_secs(10);
+
+/// Removes a directory of extracted files, also when the archive made directories in it read-only.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    fn unlock(dir: &Path) -> io::Result<()> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            // Does not follow symlinks.
+            if entry.file_type()?.is_dir() {
+                unlock(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    if fs::symlink_metadata(path)?.is_dir() {
+        let _ = unlock(path);
+    }
+    fs::remove_dir_all(path)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -86,7 +105,7 @@ impl Payload {
             }
             state.phase = Phase::Evicted;
         }
-        let _ = fs::remove_dir_all(old);
+        let _ = remove_tree(&old);
         true
     }
 
@@ -354,6 +373,31 @@ impl LazyFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_directories_are_evicted() {
+        let tmp = std::env::temp_dir().join(format!("8zip-test-ro-{}", std::process::id()));
+        let (data, outside) = (tmp.join("0"), tmp.join("outside"));
+        let mode = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("kept"), "").unwrap();
+        mode(&outside, 0o555);
+        let payload = Payload::new(data.clone());
+        // Twice: leftovers of the first removal would block the second.
+        for _ in 0..2 {
+            fs::create_dir_all(data.join("ro/sub")).unwrap();
+            fs::write(data.join("ro/sub/f"), "").unwrap();
+            std::os::unix::fs::symlink(&outside, data.join("ro/link")).unwrap();
+            mode(&data.join("ro/sub"), 0o555);
+            mode(&data.join("ro"), 0o555);
+            payload.set(Phase::Ready);
+            assert!(payload.evict(Duration::ZERO));
+            assert_eq!(fs::read_dir(&tmp).unwrap().count(), 1, "only `outside` is left");
+        }
+        assert!(outside.join("kept").exists());
+        assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o555, "symlinks are not followed");
+        remove_tree(&tmp).unwrap();
+    }
 
     #[test]
     fn contents_appear_after_the_drop() {
