@@ -37,7 +37,7 @@ pub struct Archive {
 fn is_tar(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let is = |e: &str| name.ends_with(e);
-    [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz"].into_iter().any(is)
+    [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
         || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
 }
 
@@ -115,7 +115,14 @@ fn error_text(stderr: &[u8]) -> String {
 
 fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     let out = run(Command::new("7zz").args(["l", "-spd", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
-    let text = String::from_utf8_lossy(&out).replace('\r', "");
+    let mut text = String::from_utf8_lossy(&out).replace('\r', "");
+    // Formats that hold a single file without its name, such as .xz.
+    let has = |key: &str| text.lines().any(|l| l.starts_with(key));
+    if has("Packed Size = ") && !has("Path = ") {
+        text = format!("Path = {}\n{text}", default_name(path));
+    }
+    // 7zz gives files without a time the archive's.
+    let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     Ok(text
         .split("\n\n")
         .filter_map(|block| {
@@ -136,13 +143,13 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
                     let [y, mo, d, h, mi, s] = n[..] else { return None };
                     gtk::glib::DateTime::from_local(y, mo, d, h, mi, s as f64).ok()
                 })
-                .map_or(0, |t| t.to_unix());
+                .map_or(archive_time, |t| time(t.to_unix()));
             Some(Entry {
                 item: Item {
                     path: clean(&name),
                     kind,
                     size: get("Size").and_then(|s| s.parse().ok()),
-                    mtime: time(mtime),
+                    mtime,
                     executable: mode.contains('x'),
                 },
                 encrypted: get("Encrypted") == Some("+"),
@@ -150,6 +157,15 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
             })
         })
         .collect())
+}
+
+/// The name 7zz gives a file whose name the archive doesn't store.
+fn default_name(archive: &Path) -> String {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    match name.rfind('.') {
+        Some(dot @ 1..) => name[..dot].into(),
+        _ => format!("{name}~"),
+    }
 }
 
 fn time(unix: i64) -> SystemTime {
@@ -408,6 +424,34 @@ mod tests {
         }
         fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
         assert!(Archive::open(&tmp.join("bad.zip"), "").is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn single_file() {
+        let tmp = std::env::temp_dir().join(format!("8zip-single-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("f"), "text").unwrap();
+        for (name, inside, filter) in [
+            ("a.txt.xz", "a.txt", "--xz"),
+            ("a.txt.bz2", "a.txt", "--bzip2"),
+            ("a.txt.zst", "a.txt", "--zstd"),
+            ("a.txt.lzma", "a.txt", "--lzma"),
+            ("a.txt.Z", "a.txt", "--compress"),
+            ("a.txt.gz", "a.txt", "--gzip"),
+            ("no extension", "no extension~", "--xz"),
+        ] {
+            let mut pack = Command::new("bsdtar");
+            pack.args(["-cf", name, "--format=raw", filter, "f"]).current_dir(&tmp);
+            assert!(pack.status().unwrap().success());
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            let paths: Vec<_> = a.entries.iter().map(|e| e.item.path.as_path()).collect();
+            assert_eq!(paths, [Path::new(inside)], "{name}");
+            assert!(a.entries[0].item.mtime > SystemTime::UNIX_EPOCH, "{name}");
+            let dest = tmp.join("out").join(name);
+            Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+            assert_eq!(fs::read_to_string(dest.join(inside)).unwrap(), "text", "{name}");
+        }
         fs::remove_dir_all(tmp).unwrap();
     }
 
