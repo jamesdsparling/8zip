@@ -3,6 +3,7 @@
 # Usage (inside `nix develop .#e2e`): tools/e2e/drag.sh <nautilus|thunar|nemo|dolphin> <out-dir> <source command...>
 # Env: SETTLE seconds before the drag (default 3)
 #      WAIT  seconds to wait for files after the drop (default 10)
+#      SANDBOX=1 runs the file manager like a Flatpak: it cannot see our mount and gets files through the document portal
 #      AFTER_DROP command to run just after the drop
 #      DRAG_FROM "x y" drag start (default "400 450"), DRAG_TO "x y" (default "1400 750"), EXPECT directory the destination must become identical to
 set -euo pipefail
@@ -39,12 +40,23 @@ windows() { swaymsg -t get_tree | jq '[.. | objects | select(.pid? and .app_id?)
 wait_windows() { for _ in $(seq 150); do [ "$(windows)" -ge "$1" ] && return; sleep 0.1; done; echo "window $1 never appeared"; return 1; }
 "$@" >"$out/source.log" 2>&1 &
 wait_windows 1
+box=()
+if [ -n "${SANDBOX:-}" ]; then
+    app=org.example.Target
+    gdbus call --session -d org.freedesktop.portal.Documents -o /org/freedesktop/portal/documents \
+        -m org.freedesktop.portal.Documents.GetMountPoint >"$out/portal.log"
+    mkdir -p "$run/.flatpak/1"
+    printf '[Application]\nname=%s\n[Instance]\ninstance-id=1\n' $app > "$run/flatpak-info"
+    box=(bwrap --die-with-parent --info-fd 11)
+    for d in /*; do if [ -L "$d" ]; then box+=(--symlink "$(readlink "$d")" "$d"); else box+=(--dev-bind "$d" "$d"); fi; done
+    box+=(--ro-bind "$run/flatpak-info" /.flatpak-info --bind "$run/doc/by-app/$app" "$run/doc" --tmpfs "$run/8zip")
+fi
 case $fm in
-nautilus) nautilus --new-window "$out/dest" ;;
-thunar) thunar "$out/dest" ;;
-nemo) nemo --no-desktop "$out/dest" ;;
-dolphin) dolphin --new-window "$out/dest" ;;
-esac >"$out/target.log" 2>&1 &
+nautilus) "${box[@]}" nautilus --new-window "$out/dest" ;;
+thunar) "${box[@]}" thunar "$out/dest" ;;
+nemo) "${box[@]}" nemo --no-desktop "$out/dest" ;;
+dolphin) "${box[@]}" dolphin --new-window "$out/dest" ;;
+esac >"$out/target.log" 2>&1 11>"$run/${SANDBOX:+.flatpak/1/}bwrapinfo.json" &
 wait_windows 2 || true
 sleep "${SETTLE:-3}"
 read -r fx fy <<< "${DRAG_FROM:-400 450}"; read -r tx ty <<< "${DRAG_TO:-1400 750}"
