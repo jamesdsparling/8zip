@@ -70,6 +70,8 @@ struct State {
     users: u32,
     used: Instant,
     waker: Option<Waker>,
+    /// Files whose size the archive does not record, with the size they had when evicted.
+    sizes: BTreeMap<PathBuf, Option<u64>>,
 }
 
 /// Contents of one drag, extracted into `data`.
@@ -81,7 +83,7 @@ pub struct Payload {
 
 impl Payload {
     pub fn new(data: PathBuf) -> Arc<Self> {
-        let state = State { phase: Phase::Hover, users: 0, used: Instant::now(), waker: None };
+        let state = State { phase: Phase::Hover, users: 0, used: Instant::now(), waker: None, sizes: BTreeMap::new() };
         Arc::new(Self { state: Mutex::new(state), changed: Condvar::new(), data })
     }
     pub fn set(&self, phase: Phase) {
@@ -93,14 +95,32 @@ impl Payload {
         self.state.lock().unwrap().phase
     }
 
+    fn extracted_size(&self, path: &Path) -> Option<u64> {
+        fs::symlink_metadata(self.data.join(path)).ok().map(|m| m.len())
+    }
+
+    /// The size of a file the archive records none for, once it has been extracted.
+    fn size(&self, path: &Path) -> Option<u64> {
+        // Locked throughout, so that the contents are not evicted in between.
+        let state = self.state.lock().unwrap();
+        if state.phase == Phase::Ready { self.extracted_size(path) } else { *state.sizes.get(path)? }
+    }
+
     /// Removes the extracted contents if the drop target has stopped using them. Returns whether it did.
     pub fn evict(&self, idle: Duration) -> bool {
         let old = self.data.with_extension("old");
         {
             let mut state = self.state.lock().unwrap();
             let unused = state.phase == Phase::Ready && state.users == 0 && state.used.elapsed() >= idle;
+            if !unused {
+                return false;
+            }
+            // A target that comes back later would copy a file of size 0 as empty.
+            for (path, size) in &mut state.sizes {
+                *size = self.extracted_size(path);
+            }
             // Renamed first: a new extraction needs the path free.
-            if !unused || fs::rename(&self.data, &old).is_err() {
+            if fs::rename(&self.data, &old).is_err() {
                 return false;
             }
             state.phase = Phase::Evicted;
@@ -168,18 +188,18 @@ impl Node {
     fn size_pending(&self) -> bool {
         self.unsized_file()
             && self.payload.as_ref().is_some_and(|p| match p.phase() {
-                Phase::Ready => false,
+                Phase::Ready | Phase::Evicted => false,
                 Phase::Extracting | Phase::Failed => true,
-                Phase::Hover | Phase::Evicted => self.open > 0,
+                Phase::Hover => self.open > 0,
             })
     }
 
     /// The attributes and how long the kernel may cache them. Remembers the size once it is known.
     fn attr(&mut self, ino: u64) -> (Duration, FileAttr) {
         if self.unsized_file()
-            && let Some(p) = self.payload.as_ref().filter(|p| p.phase() == Phase::Ready)
+            && let Some(p) = &self.payload
         {
-            self.item.size = fs::symlink_metadata(p.data.join(&self.item.path)).ok().map(|m| m.len());
+            self.item.size = p.size(&self.item.path);
         }
         (if self.unsized_file() { Duration::ZERO } else { TTL }, attr(ino, self))
     }
@@ -247,6 +267,9 @@ impl Fs {
                 path.push(part);
                 let is_leaf = path == item.path;
                 let new = if is_leaf { item.clone() } else { dir_item(path.clone()) };
+                if new.kind == Kind::File && new.size.is_none() {
+                    payload.state.lock().unwrap().sizes.insert(path.clone(), None);
+                }
                 at = Self::child(&mut nodes, at, part.as_os_str(), new, payload);
             }
         }
@@ -505,6 +528,7 @@ mod tests {
         drop(opened.join().unwrap());
         fs::write(data.join("d/sized"), "hello").unwrap();
         fs::write(data.join("unsized"), "unknown size").unwrap();
+        fs::write(data.join("untouched"), "not seen").unwrap();
         payload.set(Phase::Ready);
         assert_eq!(reader.join().unwrap(), b"hello");
         assert_eq!(size.join().unwrap(), 12);
@@ -522,7 +546,7 @@ mod tests {
         assert!(evicted && !data.exists());
         std::thread::sleep(TTL + Duration::from_millis(100));
         assert_eq!(fs::metadata(dir.join("unsized")).unwrap().len(), 12, "the size is remembered");
-        assert_eq!(fs::metadata(dir.join("untouched")).unwrap().len(), 0);
+        assert_eq!(fs::metadata(dir.join("untouched")).unwrap().len(), 8, "also when nothing asked for it before");
         assert_eq!(payload.phase(), Phase::Evicted, "`stat` must not extract again");
         let reader = std::thread::spawn({
             let p = dir.join("d/sized");
