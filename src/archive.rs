@@ -446,6 +446,12 @@ impl Job {
 /// Moves what was extracted into the temporary directory `tmp` next to it, and removes `tmp`. A single item moves as it
 /// is, several in a directory called `name`. Both are looked for `depth` directories down. Returns the new path.
 pub fn place(tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
+    place_with(rename_new, tmp, depth, name)
+}
+
+/// `rename` must never replace anything. Some file systems, such as NFS, can't do that: there, a single file stays in a
+/// directory called `name`.
+fn place_with(rename: Rename, tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
     let result = (|| {
         let mut root = tmp.to_owned();
         for _ in 0..depth {
@@ -455,10 +461,13 @@ pub fn place(tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
             }
         }
         let parent = tmp.parent().unwrap_or(Path::new("/"));
-        match only_child(&root)? {
-            Some(item) => move_to_free(&item, parent, item.file_name().unwrap_or(name)),
-            None => move_to_free(&root, parent, name),
+        if let Some(item) = only_child(&root)? {
+            match move_to_free(rename, &item, parent, item.file_name().unwrap_or(name)) {
+                Err(e) if unsupported(&e) => {}
+                result => return result,
+            }
         }
+        move_to_free(rename, &root, parent, name)
     })();
     let _ = remove_tree(tmp);
     result
@@ -471,7 +480,7 @@ fn only_child(dir: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 /// Moves `from` into `parent` as `name`, or as `name (2)` and so on when that is taken.
-fn move_to_free(from: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
+fn move_to_free(rename: Rename, from: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
     let meta = from.symlink_metadata()?;
     let (stem, extension) = match Path::new(name).extension() {
         Some(e) if !meta.is_dir() => (Path::new(name).file_stem().unwrap_or(name), Some(e)),
@@ -492,7 +501,14 @@ fn move_to_free(from: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf>
             free.push(e);
         }
         let to = parent.join(free);
-        match rename_new(from, &to, meta.is_dir()) {
+        let moved = match rename(from, &to) {
+            // A directory can only replace an empty one, and this one is new.
+            Err(e) if unsupported(&e) && meta.is_dir() => {
+                fs::create_dir(&to).and_then(|()| fs::rename(from, &to).inspect_err(|_| drop(fs::remove_dir(&to))))
+            }
+            result => result,
+        };
+        match moved {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
             Ok(()) => {
@@ -506,22 +522,16 @@ fn move_to_free(from: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf>
     unreachable!()
 }
 
-/// Renames, but never replaces anything.
-fn rename_new(from: &Path, to: &Path, dir: bool) -> io::Result<()> {
+type Rename = fn(&Path, &Path) -> io::Result<()>;
+
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from) {
-        // Some file systems, such as NFS, can't do that. There, a directory only ever replaces an empty one.
-        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
-            if dir {
-                fs::create_dir(to)?;
-                fs::rename(from, to).inspect_err(|_| drop(fs::remove_dir(to)))
-            } else {
-                fs::hard_link(from, to)?;
-                fs::remove_file(from)
-            }
-        }
-        result => result,
-    }
+    Ok(renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?)
+}
+
+/// Whether `rename_new` failed because the file system has no such rename.
+fn unsupported(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
 fn estimate(elapsed: Duration, fraction: f64) -> Option<Duration> {
@@ -737,6 +747,33 @@ mod tests {
         let placed = place(&tmp.join(".part"), 0, OsStr::new("a")).unwrap();
         assert_eq!(placed, tmp.join("locked"));
         assert_eq!(placed.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn place_without_rename_support() {
+        let tmp = std::env::temp_dir().join(format!("8zip-unsupported-{}", std::process::id()));
+        let part = tmp.join(".part");
+        let put = |files: &[&str]| {
+            for f in files {
+                fs::create_dir_all(part.join(f).parent().unwrap()).unwrap();
+                fs::write(part.join(f), "new").unwrap();
+            }
+            let placed = place_with(|_, _| Err(ErrorKind::InvalidInput.into()), &part, 0, OsStr::new("a")).unwrap();
+            assert!(!part.exists());
+            placed.strip_prefix(&tmp).unwrap().to_owned()
+        };
+        fs::create_dir_all(tmp.join("top")).unwrap();
+        fs::write(tmp.join("f"), "mine").unwrap();
+        fs::write(tmp.join("a"), "mine").unwrap();
+        assert_eq!(put(&["f"]), Path::new("a (2)"));
+        assert_eq!(put(&["x", "y"]), Path::new("a (3)"));
+        assert_eq!(put(&["top/x"]), Path::new("top (2)"));
+        assert!(tmp.join("a (2)/f").exists() && tmp.join("top (2)/x").exists());
+        assert_eq!(fs::read_dir(tmp.join("top")).unwrap().count(), 0);
+        for f in ["f", "a"] {
+            assert_eq!(fs::read_to_string(tmp.join(f)).unwrap(), "mine", "{f}");
+        }
         remove_tree(&tmp).unwrap();
     }
 
