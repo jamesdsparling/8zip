@@ -119,7 +119,10 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     // Formats that hold a single file without its name, such as .xz.
     let has = |key: &str| text.lines().any(|l| l.starts_with(key));
     if has("Packed Size = ") && !has("Path = ") {
-        text = format!("Path = {}\n{text}", default_name(path)?);
+        let out = run(Command::new("7zz").args(["l", "-spd", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
+        let table = String::from_utf8_lossy(&out);
+        let name = default_name(&text, &table).ok_or("7zz did not name the file in the archive")?;
+        text = format!("Path = {name}\n{text}");
     }
     // 7zz gives files without a time the archive's.
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -160,11 +163,12 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// The name 7zz gives a file whose name the archive doesn't store. Only its table shows it, in the last column.
-fn default_name(archive: &Path) -> Result<String, String> {
-    let out = run(Command::new("7zz").args(["l", "-spd", "-ba", "-sccUTF-8", "--"]).arg(archive), "")?;
-    let text = String::from_utf8_lossy(&out);
-    let name = text.lines().next().and_then(|l| l.get(53..)).filter(|n| !n.is_empty());
-    name.map(Into::into).ok_or("7zz did not name the file in the archive".into())
+/// `details` is the `-slt` listing of the same archive.
+fn default_name<'a>(details: &str, table: &'a str) -> Option<&'a str> {
+    // Sizes over 12 digits push the name to the right.
+    let sizes = details.lines().filter_map(|l| l.strip_prefix("Size = ").or(l.strip_prefix("Packed Size = ")));
+    let column = 53 + sizes.map(|s| s.len().saturating_sub(12)).sum::<usize>();
+    table.lines().next()?.get(column..).filter(|n| !n.is_empty())
 }
 
 fn time(unix: i64) -> SystemTime {
@@ -424,6 +428,18 @@ mod tests {
         fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
         assert!(Archive::open(&tmp.join("bad.zip"), "").is_err());
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn name_after_large_size() {
+        for (size, packed, line) in [
+            ("1073741824000", "263200000", "                    ..... 1073741824000    263200000  disk.img"),
+            ("1073741824000", "1073741824001", "                    ..... 1073741824000 1073741824001  disk.img"),
+            ("", "", "                    .....                            disk.img"),
+        ] {
+            let details = format!("Size = {size}\nPacked Size = {packed}\nMethod = LZMA2:18 CRC64\n\n");
+            assert_eq!(default_name(&details, line), Some("disk.img"), "{line}");
+        }
     }
 
     #[test]
