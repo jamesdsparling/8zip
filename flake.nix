@@ -15,13 +15,17 @@
         version = "0.1.0";
         src = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./examples ];
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./examples ./data ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
         buildInputs = libs;
         # The tests need FUSE, which the build sandbox lacks: tools/check.sh runs them.
         doCheck = false;
+        postInstall = ''
+          install -Dm644 data/*.desktop -t $out/share/applications
+          install -Dm644 data/*.svg -t $out/share/icons/hicolor/scalable/apps
+        '';
         # fusermount3 must be the setuid wrapper, so it comes from the system PATH.
         preFixup = "gappsWrapperArgs+=(--prefix PATH : ${pkgs.lib.makeBinPath backends})";
         meta.mainProgram = "eightzip";
