@@ -1,6 +1,6 @@
 use adw::prelude::*;
 use eightzip::{
-    archive::{Archive, Job, WRONG_PASSWORD},
+    archive::{Archive, Job, WRONG_PASSWORD, place},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
 };
 use gtk::{gdk, gio, glib};
@@ -454,23 +454,27 @@ impl Window {
         self.toasts.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
     }
 
-    /// Extracts the selection (or everything) into a new folder named after the archive. Returns whether it succeeded.
+    /// Extracts the selection (or everything) into `parent`: a single item as it is, several in a new folder named after
+    /// the archive. Returns whether it succeeded.
     async fn extract_to(&self, parent: &Path) -> bool {
         let Some(archive) = self.archive.borrow().clone() else { return false };
         let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(&*name, |s| s.0), |s| s.0);
         let stem = if stem.is_empty() { "archive" } else { stem };
-        let free = || {
-            (1..)
-                .map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
-                .find(|p| p.symlink_metadata().is_err())
-                .unwrap()
-        };
-        let dest = self.extract(&archive, &self.selected(), free).await;
-        if let Some(dest) = &dest {
-            self.toast(&format!("Extracted to {}", dest.display()));
+        let paths = self.selected();
+        // The tools drop the `/` of absolute names.
+        let depth =
+            paths.first().map_or(0, |p| p.strip_prefix("/").unwrap_or(p).components().count().saturating_sub(1));
+        let tmp = || parent.join(format!(".8zip-{}", glib::uuid_string_random()));
+        let Some(tmp) = self.extract(&archive, &paths, tmp).await else { return false };
+        match place(&tmp, depth, stem.as_ref()) {
+            Ok(dest) => self.toast(&format!("Extracted to {}", dest.display())),
+            Err(e) => {
+                self.toast(&e.to_string());
+                return false;
+            }
         }
-        dest.is_some()
+        true
     }
 
     /// Asks for the password of the archive at `path`. `None` when cancelled or the window is closed.
@@ -619,7 +623,7 @@ fn main() -> glib::ExitCode {
         glib::Char::from(0),
         glib::OptionFlags::NONE,
         glib::OptionArg::Filename,
-        "Extract an archive into a new folder next to it",
+        "Extract an archive next to itself",
         Some("ARCHIVE"),
     );
     app.connect_handle_local_options(|app, options| {

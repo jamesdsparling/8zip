@@ -28,6 +28,7 @@ one inner `.tar`. Both run as subprocesses: cancelling is a kill, and a crash in
 Progress is `7zz`'s percentage, or the share of the archive fed to `bsdtar`.
 
 Extraction always goes to a new directory and refuses an existing one, so it never overwrites anything.
+The result is then moved into place with a rename that can't replace anything (`place` in `src/archive.rs`).
 
 ## Language: Rust, gtk4-rs, libadwaita
 

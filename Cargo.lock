@@ -82,6 +82,7 @@ dependencies = [
  "fuser",
  "gtk4",
  "libadwaita",
+ "rustix",
  "wayland-client",
  "wayland-protocols-wlr",
 ]

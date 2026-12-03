@@ -1,13 +1,16 @@
 //! Listing and extraction through external tools: `bsdtar` for tar archives, `7zz` for everything else.
-use crate::lazyfs::{Item, Kind};
+use crate::lazyfs::{Item, Kind, remove_tree};
 use gtk::prelude::FileExt;
 use std::{
     cell::RefCell,
     collections::HashSet,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    io::{self, ErrorKind, Read, Write},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::PermissionsExt,
+    },
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -287,7 +290,7 @@ impl Job {
             let result = self.run(archive, entries, dest, password);
             let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
             if result.is_err() {
-                let _ = fs::remove_dir_all(dest);
+                let _ = remove_tree(dest);
             }
             result
         });
@@ -437,6 +440,87 @@ impl Job {
                 }
             }
         }
+    }
+}
+
+/// Moves what was extracted into the temporary directory `tmp` next to it, and removes `tmp`. A single item moves as it
+/// is, several in a directory called `name`. Both are looked for `depth` directories down. Returns the new path.
+pub fn place(tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
+    let result = (|| {
+        let mut root = tmp.to_owned();
+        for _ in 0..depth {
+            match only_child(&root)? {
+                Some(dir) if dir.symlink_metadata()?.is_dir() => root = dir,
+                _ => break,
+            }
+        }
+        let parent = tmp.parent().unwrap_or(Path::new("/"));
+        match only_child(&root)? {
+            Some(item) => move_to_free(&item, parent, item.file_name().unwrap_or(name)),
+            None => move_to_free(&root, parent, name),
+        }
+    })();
+    let _ = remove_tree(tmp);
+    result
+}
+
+fn only_child(dir: &Path) -> io::Result<Option<PathBuf>> {
+    let mut entries = fs::read_dir(dir)?;
+    let first = entries.next().transpose()?;
+    Ok(first.filter(|_| entries.next().is_none()).map(|e| e.path()))
+}
+
+/// Moves `from` into `parent` as `name`, or as `name (2)` and so on when that is taken.
+fn move_to_free(from: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let meta = from.symlink_metadata()?;
+    let (stem, extension) = match Path::new(name).extension() {
+        Some(e) if !meta.is_dir() => (Path::new(name).file_stem().unwrap_or(name), Some(e)),
+        _ => (name, None),
+    };
+    // A read-only directory can't move to another parent.
+    let mode = meta.permissions();
+    if meta.is_dir() {
+        fs::set_permissions(from, fs::Permissions::from_mode(mode.mode() | 0o700))?;
+    }
+    for n in 1.. {
+        let mut free = stem.to_owned();
+        if n > 1 {
+            free.push(format!(" ({n})"));
+        }
+        if let Some(e) = extension {
+            free.push(".");
+            free.push(e);
+        }
+        let to = parent.join(free);
+        match rename_new(from, &to, meta.is_dir()) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+            Ok(()) => {
+                if meta.is_dir() {
+                    fs::set_permissions(&to, mode)?;
+                }
+                return Ok(to);
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Renames, but never replaces anything.
+fn rename_new(from: &Path, to: &Path, dir: bool) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from) {
+        // Some file systems, such as NFS, can't do that. There, a directory only ever replaces an empty one.
+        Err(e) if matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {
+            if dir {
+                fs::create_dir(to)?;
+                fs::rename(from, to).inspect_err(|_| drop(fs::remove_dir(to)))
+            } else {
+                fs::hard_link(from, to)?;
+                fs::remove_file(from)
+            }
+        }
+        result => result,
     }
 }
 
@@ -616,6 +700,60 @@ mod tests {
             fs::remove_dir_all(dest).unwrap();
         }
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn place_without_replacing() {
+        let tmp = std::env::temp_dir().join(format!("8zip-place-{}", std::process::id()));
+        let put = |files: &[&str], depth| {
+            let part = tmp.join(".part");
+            for f in files {
+                fs::create_dir_all(part.join(f).parent().unwrap()).unwrap();
+                fs::write(part.join(f), "new").unwrap();
+            }
+            let placed = place(&part, depth, OsStr::new("a.b")).unwrap();
+            assert!(!part.exists());
+            placed.strip_prefix(&tmp).unwrap().to_owned()
+        };
+        fs::create_dir_all(tmp.join("top")).unwrap();
+        for f in ["f.txt", "a.b", "top/mine"] {
+            fs::write(tmp.join(f), "mine").unwrap();
+        }
+        assert_eq!(put(&["f.txt"], 0), Path::new("f (2).txt"));
+        assert_eq!(put(&["f.txt"], 0), Path::new("f (3).txt"));
+        assert_eq!(put(&["top/x", "top/y"], 0), Path::new("top (2)"));
+        assert_eq!(put(&["x", "y"], 0), Path::new("a.b (2)"));
+        assert_eq!(put(&["top/sub/x"], 2), Path::new("x"));
+        assert_eq!(put(&["top/sub/x", "top/sub/y"], 2), Path::new("a.b (3)"));
+        assert!(tmp.join("a.b (3)/y").exists() && tmp.join("top (2)/x").exists());
+        for f in ["f.txt", "a.b", "top/mine"] {
+            assert_eq!(fs::read_to_string(tmp.join(f)).unwrap(), "mine", "{f}");
+        }
+        assert_eq!(fs::read_dir(tmp.join("top")).unwrap().count(), 1);
+
+        let locked = tmp.join(".part/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let placed = place(&tmp.join(".part"), 0, OsStr::new("a")).unwrap();
+        assert_eq!(placed, tmp.join("locked"));
+        assert_eq!(placed.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn failure_leaves_nothing() {
+        let tmp = std::env::temp_dir().join(format!("8zip-failure-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("ro")).unwrap();
+        fs::write(tmp.join("ro/a"), "text").unwrap();
+        fs::write(tmp.join("z"), vec![1; 1 << 20]).unwrap();
+        fs::set_permissions(tmp.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let mut pack = Command::new("bsdtar");
+        assert!(pack.args(["-cf", "t.tar", "ro", "z"]).current_dir(&tmp).status().unwrap().success());
+        let a = Archive::open(&tmp.join("t.tar"), "").unwrap();
+        File::options().write(true).open(&a.path).unwrap().set_len(1 << 19).unwrap();
+        assert!(Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").is_err());
+        assert!(!tmp.join("out").exists());
+        remove_tree(&tmp).unwrap();
     }
 
     #[test]
