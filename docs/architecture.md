@@ -1,0 +1,34 @@
+# Architecture decisions
+
+Decided 2026-12-03, from spikes run against real file managers (`tools/e2e/`).
+
+## Drag-out: a lazy FUSE mount
+
+Dragged entries are published on a read-only FUSE mount (`$XDG_RUNTIME_DIR/8zip`). Names and sizes exist at once;
+reading contents blocks until the extraction started by the drop has finished (`src/lazyfs.rs`).
+
+| Approach | Nautilus 50 | Thunar 4.20 | Nemo 6.6 | Dolphin 26.04 |
+|---|---|---|---|---|
+| Answer the data request late, after extracting | works, 45 s delay too | drop refused | drop refused | nothing copied |
+| **Lazy FUSE files** (chosen) | works, 45 s delay too | works | works | inconclusive |
+
+- Targets ask for the file list while hovering (Nautilus: `gtk_drop_target_set_preload`), so extracting "on request"
+  would extract on hover. GTK3 refuses the drop without that answer.
+- Dolphin is inconclusive: in the headless harness it does not copy ordinary existing files either (issue 2).
+- XDS (`XdndDirectSave0`, where the target names the destination) is in Thunar, Nemo and xarchiver but not in GTK4
+  Nautilus, and is built on X11 window properties. Ark → Dolphin uses a private D-Bus call
+  (`application/x-kde-ark-dndextract-*`); we could offer it as well.
+- Reads before the drop fail after 500 ms, so a file manager sniffing types on hover never triggers extraction.
+- Costs: a drop is written twice (cache, then destination), and FUSE (`fusermount3`) is required.
+
+## Backends: the right tool per format, two of them
+
+`7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive.rs`). `7zz` lists a `.tar.gz` as
+one inner `.tar`. Both run as subprocesses: cancelling is a kill, and a crash in a decoder cannot take the GUI down.
+Progress is `7zz`'s percentage, or the share of the archive fed to `bsdtar`.
+
+Extraction always goes to a new directory and refuses an existing one, so it never overwrites anything.
+
+## Language: Rust, gtk4-rs, libadwaita
+
+`fuser` and the GTK bindings cover everything needed; nothing found so far needs another language.

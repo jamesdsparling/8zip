@@ -7,7 +7,6 @@ repos="
 7zip         https://github.com/ip7z/7zip
 p7zip        https://github.com/p7zip-project/p7zip
 libarchive   https://github.com/libarchive/libarchive
-atool        https://repo.or.cz/atool.git
 ark          https://invent.kde.org/utilities/ark.git
 file-roller  https://gitlab.gnome.org/GNOME/file-roller.git
 xarchiver    https://github.com/ib/xarchiver
@@ -30,4 +29,9 @@ while read -r name url; do
     fi
 done <<< "$repos"
 rm -f /tmp/fetch-refs.$$
+# atool's git mirror is not reachable from here: use the release nixpkgs builds from.
+if [ ! -d refs/atool ] && { [ $# -eq 0 ] || [[ " $* " == *" atool "* ]]; }; then
+    src=$(nix build --no-link --print-out-paths nixpkgs#atool.src) && mkdir refs/atool &&
+        tar -xf "$src" --strip-components=1 -C refs/atool && echo "fetch  atool" || fail=1
+fi
 exit $fail

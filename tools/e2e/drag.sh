@@ -3,6 +3,7 @@
 # Usage (inside `nix develop .#e2e`): tools/e2e/drag.sh <nautilus|thunar|nemo|dolphin> <out-dir> <source command...>
 # Env: SETTLE seconds before the drag (default 3)
 #      WAIT  seconds to wait for files after the drop (default 10)
+#      AFTER_DROP command to run just after the drop
 #      DRAG_FROM "x y" drag start (default "400 450"), DRAG_TO "x y" (default "1400 750"), EXPECT directory the destination must become identical to
 set -euo pipefail
 : "${EXPECT:?directory with the expected result}"
@@ -55,6 +56,7 @@ read -r fx fy <<< "${DRAG_FROM:-400 450}"; read -r tx ty <<< "${DRAG_TO:-1400 75
 } | "$root/target/debug/examples/vpointer" 1600 900 >"$out/pointer.log" 2>&1 &
 pointer=$!
 sleep 4; grim "$out/dropped.png" || true
+eval "${AFTER_DROP:-}" || true
 deadline=$((SECONDS + ${WAIT:-10}))
 while [ $SECONDS -lt $deadline ]; do diff -r "$EXPECT" "$out/dest" >/dev/null 2>&1 && break; sleep 0.2; done
 grim "$out/after.png" || true

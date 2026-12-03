@@ -1,11 +1,19 @@
 //! Virtual pointer for headless tests. Reads commands from stdin:
 //! `move X Y`, `press`, `release`, `sleep MS`. Coordinates are output pixels (WIDTH HEIGHT args).
-use std::{io::BufRead, thread::sleep, time::{Duration, Instant}};
-use wayland_client::{Connection, Dispatch, QueueHandle, globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_pointer::ButtonState, wl_registry, wl_seat}};
+use std::{
+    io::BufRead,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use wayland_client::{
+    Connection, Dispatch, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_pointer::ButtonState, wl_registry, wl_seat},
+};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1 as Manager,
-    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1 as Pointer};
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1 as Pointer,
+};
 
 struct S;
 macro_rules! ignore { ($($t:ty, $d:ty);*) => { $(impl Dispatch<$t, $d> for S {
@@ -31,7 +39,10 @@ fn main() {
             ["move", x, y] => pointer.motion_absolute(now, x.parse().unwrap(), y.parse().unwrap(), dims[0], dims[1]),
             ["press"] => pointer.button(now, 0x110, ButtonState::Pressed),
             ["release"] => pointer.button(now, 0x110, ButtonState::Released),
-            ["sleep", ms] => { sleep(Duration::from_millis(ms.parse().unwrap())); continue }
+            ["sleep", ms] => {
+                sleep(Duration::from_millis(ms.parse().unwrap()));
+                continue;
+            }
             _ => continue,
         }
         pointer.frame();

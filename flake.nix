@@ -10,6 +10,23 @@
       backends = with pkgs; [ _7zz libarchive ];
     in
     {
+      packages.x86_64-linux.default = pkgs.rustPlatform.buildRustPackage {
+        pname = "eightzip";
+        version = "0.1.0";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./examples ];
+        };
+        cargoLock.lockFile = ./Cargo.lock;
+        nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
+        buildInputs = libs;
+        # The tests need FUSE, which the build sandbox lacks: tools/check.sh runs them.
+        doCheck = false;
+        # fusermount3 must be the setuid wrapper, so it comes from the system PATH.
+        preFixup = "gappsWrapperArgs+=(--prefix PATH : ${pkgs.lib.makeBinPath backends})";
+        meta.mainProgram = "eightzip";
+      };
+
       devShells.x86_64-linux = {
         default = pkgs.mkShell {
           packages = build ++ backends;

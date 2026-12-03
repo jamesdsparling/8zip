@@ -88,7 +88,11 @@ impl Fs {
     /// Answers with `read(extracted file)` once the payload is ready, without blocking the session thread.
     fn serve(&self, ino: INodeNo, reply: ReplyData, read: impl FnOnce(&Path) -> io::Result<Vec<u8>> + Send + 'static) {
         *self.1.lock().unwrap() = Some(Instant::now());
-        let found = self.0.lock().unwrap().get(ino.0 as usize - 1)
+        let found = self
+            .0
+            .lock()
+            .unwrap()
+            .get(ino.0 as usize - 1)
             .and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
         let ready = payload.phase() == Phase::Ready;
@@ -145,8 +149,23 @@ fn attr(ino: u64, node: &Node) -> FileAttr {
         Kind::Symlink => (FileType::Symlink, 0o777),
     };
     let t = i.mtime;
-    FileAttr { ino: INodeNo(ino + 1), size, blocks: size.div_ceil(512), atime: t, mtime: t, ctime: t, crtime: t,
-        kind, perm, nlink: 1, uid, gid, rdev: 0, blksize: 4096, flags: 0 }
+    FileAttr {
+        ino: INodeNo(ino + 1),
+        size,
+        blocks: size.div_ceil(512),
+        atime: t,
+        mtime: t,
+        ctime: t,
+        crtime: t,
+        kind,
+        perm,
+        nlink: 1,
+        uid,
+        gid,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
 }
 
 impl Filesystem for Fs {
@@ -175,8 +194,17 @@ impl Filesystem for Fs {
         reply.opened(FileHandle(0), if sized { FopenFlags::empty() } else { FopenFlags::FOPEN_DIRECT_IO });
     }
 
-    fn read(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, size: u32, _: OpenFlags,
-        _: Option<LockOwner>, reply: ReplyData) {
+    fn read(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        size: u32,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
         self.serve(ino, reply, move |path| {
             let file = fs::OpenOptions::new().read(true).custom_flags(0o400000 /* O_NOFOLLOW */).open(path)?;
             let (mut buf, mut n) = (vec![0; size as usize], 0);
@@ -195,8 +223,8 @@ impl Filesystem for Fs {
         let nodes = self.0.lock().unwrap();
         let Some(node) = nodes.get(ino.0 as usize - 1) else { return reply.error(Errno::ENOENT) };
         let dots = [(ino.0, FileType::Directory, OsStr::new(".")), (ino.0, FileType::Directory, OsStr::new(".."))];
-        let children = node.children.iter()
-            .map(|(name, i)| (i + 1, attr(*i, &nodes[*i as usize]).kind, name.as_os_str()));
+        let children =
+            node.children.iter().map(|(name, i)| (i + 1, attr(*i, &nodes[*i as usize]).kind, name.as_os_str()));
         for (n, (ino, kind, name)) in dots.into_iter().chain(children).enumerate().skip(offset as usize) {
             if reply.add(INodeNo(ino), n as u64 + 1, kind, name) {
                 break;
@@ -218,7 +246,8 @@ impl LazyFs {
         let root = Node { item: dir_item(PathBuf::new()), children: BTreeMap::new(), payload: None };
         let fs = Fs(Arc::new(Mutex::new(vec![root])), Arc::default());
         let mut config = Config::default();
-        config.mount_options = vec![MountOption::RO, MountOption::NoSuid, MountOption::NoDev, MountOption::FSName("8zip".into())];
+        config.mount_options =
+            vec![MountOption::RO, MountOption::NoSuid, MountOption::NoDev, MountOption::FSName("8zip".into())];
         let session = spawn_mount(fs.clone(), mountpoint, &config)?;
         Ok(Self { fs, mountpoint: mountpoint.into(), _session: session })
     }
@@ -245,15 +274,25 @@ mod tests {
         fs::create_dir_all(data.join("d")).unwrap();
         let lazy = LazyFs::mount(&mnt).unwrap();
         let payload = Payload::new(data.clone());
-        let file = |p: &str, size| Item { path: p.into(), kind: Kind::File, size, mtime: SystemTime::now(), executable: false };
-        let dir = lazy.publish(&[file("d/sized", Some(5)), file("unsized", None), file("../escape", Some(1))], &payload);
+        let file = |p: &str, size| Item {
+            path: p.into(),
+            kind: Kind::File,
+            size,
+            mtime: SystemTime::now(),
+            executable: false,
+        };
+        let dir =
+            lazy.publish(&[file("d/sized", Some(5)), file("unsized", None), file("../escape", Some(1))], &payload);
 
         assert_eq!(fs::metadata(dir.join("d/sized")).unwrap().len(), 5);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         assert!(fs::read(dir.join("d/sized")).is_err(), "hover must not block or extract");
 
         payload.set(Phase::Extracting);
-        let reader = std::thread::spawn({ let p = dir.join("d/sized"); move || fs::read(p).unwrap() });
+        let reader = std::thread::spawn({
+            let p = dir.join("d/sized");
+            move || fs::read(p).unwrap()
+        });
         std::thread::sleep(Duration::from_millis(200));
         assert!(!reader.is_finished());
         fs::write(data.join("d/sized"), "hello").unwrap();

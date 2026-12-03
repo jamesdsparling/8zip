@@ -36,7 +36,8 @@ impl Shared {
         let point = glib::user_runtime_dir().join("8zip");
         let _ = Command::new("fusermount3").args(["-uzq"]).arg(&point).output();
         let _ = std::fs::remove_dir_all(Self::cache());
-        *self.mount.borrow_mut() = Some(LazyFs::mount(&point).map_err(|e| format!("Dragging out is unavailable: {e}"))?);
+        *self.mount.borrow_mut() =
+            Some(LazyFs::mount(&point).map_err(|e| format!("Dragging out is unavailable: {e}"))?);
         Ok(())
     }
 
@@ -87,8 +88,11 @@ impl Window {
         let items = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::MultiSelection::new(Some(items.clone()));
         let view = gtk::ColumnView::builder().model(&selection).build();
-        let (open, up, extract) = (button("document-open-symbolic", "Open Archive"), button("go-up-symbolic", "Parent Folder"),
-            gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build());
+        let (open, up, extract) = (
+            button("document-open-symbolic", "Open Archive"),
+            button("go-up-symbolic", "Parent Folder"),
+            gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
+        );
         up.set_sensitive(false);
         let title = adw::WindowTitle::new("8zip", "");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
@@ -96,8 +100,14 @@ impl Window {
         header.pack_start(&up);
         header.pack_end(&extract);
         let stack = gtk::Stack::new();
-        stack.add_named(&adw::StatusPage::builder().icon_name("package-x-generic-symbolic").title("Open an Archive")
-            .description("Drag files out of it into any application").build(), Some("empty"));
+        stack.add_named(
+            &adw::StatusPage::builder()
+                .icon_name("package-x-generic-symbolic")
+                .title("Open an Archive")
+                .description("Drag files out of it into any application")
+                .build(),
+            Some("empty"),
+        );
         stack.add_named(&adw::Spinner::new(), Some("loading"));
         stack.add_named(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build(), Some("list"));
         let toasts = adw::ToastOverlay::new();
@@ -106,11 +116,28 @@ impl Window {
         let content = adw::ToolbarView::builder().content(&toasts).build();
         content.add_top_bar(&header);
         content.add_bottom_bar(&jobs);
-        let window = adw::ApplicationWindow::builder().application(&shared.app).title("8zip")
-            .default_width(800).default_height(560).content(&content).build();
+        let window = adw::ApplicationWindow::builder()
+            .application(&shared.app)
+            .title("8zip")
+            .default_width(800)
+            .default_height(560)
+            .content(&content)
+            .build();
 
-        let this = Rc::new(Self { shared: shared.clone(), window, title, toasts, stack, items, selection, jobs, up, extract,
-            archive: RefCell::default(), dir: RefCell::default() });
+        let this = Rc::new(Self {
+            shared: shared.clone(),
+            window,
+            title,
+            toasts,
+            stack,
+            items,
+            selection,
+            jobs,
+            up,
+            extract,
+            archive: RefCell::default(),
+            dir: RefCell::default(),
+        });
         this.column(&view, "Name", true, |i| i.path.file_name().unwrap_or_default().to_string_lossy().into());
         this.column(&view, "Size", false, |i| match (&i.kind, i.size) {
             (Kind::File, Some(size)) => glib::format_size(size).into(),
@@ -121,7 +148,11 @@ impl Window {
             glib::DateTime::from_unix_local(unix).and_then(|t| t.format("%x %H:%M")).map_or(String::new(), Into::into)
         });
         let w = this.clone();
-        view.connect_activate(move |_, n| if let Some(i) = item_of(w.items.item(n)).filter(|i| i.kind == Kind::Dir) { w.show(i.path) });
+        view.connect_activate(move |_, n| {
+            if let Some(i) = item_of(w.items.item(n)).filter(|i| i.kind == Kind::Dir) {
+                w.show(i.path)
+            }
+        });
         let w = this.clone();
         this.up.connect_clicked(move |_| {
             let parent = w.dir.borrow().parent().map(Path::to_path_buf);
@@ -147,7 +178,10 @@ impl Window {
             });
         });
         let s = shared.clone();
-        this.window.connect_close_request(move |_| { s.linger(); glib::Propagation::Proceed });
+        this.window.connect_close_request(move |_| {
+            s.linger();
+            glib::Propagation::Proceed
+        });
         this
     }
 
@@ -160,7 +194,9 @@ impl Window {
             if main {
                 row.append(&gtk::Image::new());
             }
-            row.append(&gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build());
+            row.append(
+                &gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build(),
+            );
             this.add_drag(&row, cell);
             cell.set_child(Some(&row));
         });
@@ -168,12 +204,18 @@ impl Window {
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
             let (Some(item), Some(row)) = (item_of(cell.item()), cell.child()) else { return };
             if let Some(image) = row.first_child().and_downcast::<gtk::Image>() {
-                let mime = if item.kind == Kind::Dir { "inode/directory".into() } else { gio::content_type_guess(Some(&item.path), None::<&[u8]>).0 };
+                let mime = if item.kind == Kind::Dir {
+                    "inode/directory".into()
+                } else {
+                    gio::content_type_guess(Some(&item.path), None::<&[u8]>).0
+                };
                 image.set_from_gicon(&gio::content_type_get_icon(&mime));
             }
             row.last_child().and_downcast::<gtk::Label>().unwrap().set_label(&text(&item));
         });
-        view.append_column(&gtk::ColumnViewColumn::builder().title(title).factory(&factory).expand(main).resizable(true).build());
+        view.append_column(
+            &gtk::ColumnViewColumn::builder().title(title).factory(&factory).expand(main).resizable(true).build(),
+        );
     }
 
     fn selected(&self) -> Vec<PathBuf> {
@@ -219,7 +261,9 @@ impl Window {
         self.stack.set_visible_child_name("loading");
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let opened = gio::spawn_blocking(move || Archive::open(&path)).await.unwrap_or_else(|_| Err("Could not read the archive".into()));
+            let opened = gio::spawn_blocking(move || Archive::open(&path))
+                .await
+                .unwrap_or_else(|_| Err("Could not read the archive".into()));
             match opened {
                 Ok(archive) => {
                     this.title.set_title(&archive.path.file_name().unwrap_or_default().to_string_lossy());
@@ -256,10 +300,16 @@ impl Window {
         let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(&*name, |s| s.0), |s| s.0);
         let stem = if stem.is_empty() { "archive" } else { stem };
-        let dest = (1..).map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
-            .find(|p| p.symlink_metadata().is_err()).unwrap();
+        let dest = (1..)
+            .map(|n| parent.join(if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") }))
+            .find(|p| p.symlink_metadata().is_err())
+            .unwrap();
         let (this, shown) = (self.clone(), dest.display().to_string());
-        self.start(&self.selected(), dest, move |ok| if ok { this.toast(&format!("Extracted to {shown}")) });
+        self.start(&self.selected(), dest, move |ok| {
+            if ok {
+                this.toast(&format!("Extracted to {shown}"))
+            }
+        });
     }
 
     fn start(self: &Rc<Self>, paths: &[PathBuf], dest: PathBuf, done: impl Fn(bool) + 'static) {
@@ -275,8 +325,14 @@ impl Window {
         let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).hexpand(true).build();
         text.append(&label);
         text.append(&bar);
-        let cancel = gtk::Button::builder().icon_name("process-stop-symbolic").tooltip_text("Cancel").css_classes(["flat"]).valign(gtk::Align::Center).build();
-        let row = gtk::Box::builder().spacing(12).margin_start(12).margin_end(12).margin_top(8).margin_bottom(8).build();
+        let cancel = gtk::Button::builder()
+            .icon_name("process-stop-symbolic")
+            .tooltip_text("Cancel")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        let row =
+            gtk::Box::builder().spacing(12).margin_start(12).margin_end(12).margin_top(8).margin_bottom(8).build();
         row.append(&text);
         row.append(&cancel);
         self.jobs.append(&row);
@@ -291,7 +347,9 @@ impl Window {
             if let Some(result) = job.result() {
                 this.jobs.remove(&row);
                 this.shared.running.set(this.shared.running.get() - 1);
-                if let Err(e) = &result && !job.is_cancelled() {
+                if let Err(e) = &result
+                    && !job.is_cancelled()
+                {
                     this.toast(e);
                 }
                 done(result.is_ok());
@@ -318,7 +376,12 @@ fn duration(t: Duration) -> String {
 
 fn main() -> glib::ExitCode {
     let app = adw::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_OPEN);
-    let shared = Rc::new(Shared { app: app.clone(), mount: RefCell::default(), drags: Cell::default(), running: Cell::default() });
+    let shared = Rc::new(Shared {
+        app: app.clone(),
+        mount: RefCell::default(),
+        drags: Cell::default(),
+        running: Cell::default(),
+    });
     let s = shared.clone();
     let error = Rc::new(RefCell::new(None));
     let e = error.clone();

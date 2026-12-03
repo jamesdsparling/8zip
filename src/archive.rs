@@ -7,7 +7,10 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, atomic::{AtomicBool, AtomicU32, Ordering::Relaxed}},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -58,7 +61,13 @@ impl Archive {
             if path == e.item.path {
                 found.insert(path, e.item.clone());
             } else {
-                found.entry(path.clone()).or_insert(Item { path, kind: Kind::Dir, size: None, executable: false, ..e.item });
+                found.entry(path.clone()).or_insert(Item {
+                    path,
+                    kind: Kind::Dir,
+                    size: None,
+                    executable: false,
+                    ..e.item
+                });
             }
         }
         let mut items: Vec<Item> = found.into_values().collect();
@@ -82,23 +91,39 @@ fn list_7z(path: &Path) -> Result<Vec<Entry>, String> {
     // An empty password makes encrypted headers an error instead of a prompt.
     let out = run(Command::new("7zz").args(["l", "-slt", "-ba", "-sccUTF-8", "-p", "--"]).arg(path))?;
     let text = String::from_utf8_lossy(&out).replace('\r', "");
-    Ok(text.split("\n\n").filter_map(|block| {
-        let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
-        let name = OsString::from(get("Path")?);
-        let attrs = get("Attributes").unwrap_or("");
-        let mode = attrs.split(' ').next_back().unwrap_or("");
-        let kind = if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') { Kind::Dir }
-            else if mode.starts_with('l') { Kind::Symlink }
-            else { Kind::File };
-        let mtime = get("Modified").and_then(|m| {
-            let n: Vec<i32> = m.get(..19)?.split(['-', ' ', ':']).map_while(|p| p.parse().ok()).collect();
-            let [y, mo, d, h, mi, s] = n[..] else { return None };
-            gtk::glib::DateTime::from_local(y, mo, d, h, mi, s as f64).ok()
-        }).map_or(0, |t| t.to_unix());
-        Some(Entry { item: Item {
-            path: clean(&name), kind, size: get("Size").and_then(|s| s.parse().ok()), mtime: time(mtime),
-            executable: mode.contains('x') }, name })
-    }).collect())
+    Ok(text
+        .split("\n\n")
+        .filter_map(|block| {
+            let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
+            let name = OsString::from(get("Path")?);
+            let attrs = get("Attributes").unwrap_or("");
+            let mode = attrs.split(' ').next_back().unwrap_or("");
+            let kind = if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') {
+                Kind::Dir
+            } else if mode.starts_with('l') {
+                Kind::Symlink
+            } else {
+                Kind::File
+            };
+            let mtime = get("Modified")
+                .and_then(|m| {
+                    let n: Vec<i32> = m.get(..19)?.split(['-', ' ', ':']).map_while(|p| p.parse().ok()).collect();
+                    let [y, mo, d, h, mi, s] = n[..] else { return None };
+                    gtk::glib::DateTime::from_local(y, mo, d, h, mi, s as f64).ok()
+                })
+                .map_or(0, |t| t.to_unix());
+            Some(Entry {
+                item: Item {
+                    path: clean(&name),
+                    kind,
+                    size: get("Size").and_then(|s| s.parse().ok()),
+                    mtime: time(mtime),
+                    executable: mode.contains('x'),
+                },
+                name,
+            })
+        })
+        .collect())
 }
 
 fn time(unix: i64) -> SystemTime {
@@ -109,24 +134,43 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     let mut at = OsString::from("@");
     at.push(path);
     let out = run(Command::new("bsdtar").args(["-cf", "-", "--format=mtree"]).arg(at))?;
-    Ok(out.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")).filter_map(|line| {
-        let mut words = line.split(|b| *b == b' ');
-        let name = unescape(words.next()?);
-        let words: Vec<_> = words.map(String::from_utf8_lossy).collect();
-        let get = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
-        let kind = match get("type=")? { "dir" => Kind::Dir, "link" => Kind::Symlink, "file" => Kind::File, _ => return None };
-        let mtime = get("time=").and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0);
-        let mode = get("mode=").and_then(|m| u32::from_str_radix(m, 8).ok()).unwrap_or(0);
-        Some(Entry { item: Item { path: clean(&name), kind, size: get("size=").and_then(|s| s.parse().ok()),
-            mtime: time(mtime), executable: mode & 0o100 != 0 }, name })
-    }).collect())
+    Ok(out
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
+        .filter_map(|line| {
+            let mut words = line.split(|b| *b == b' ');
+            let name = unescape(words.next()?);
+            let words: Vec<_> = words.map(String::from_utf8_lossy).collect();
+            let get = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
+            let kind = match get("type=")? {
+                "dir" => Kind::Dir,
+                "link" => Kind::Symlink,
+                "file" => Kind::File,
+                _ => return None,
+            };
+            let mtime = get("time=").and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0);
+            let mode = get("mode=").and_then(|m| u32::from_str_radix(m, 8).ok()).unwrap_or(0);
+            Some(Entry {
+                item: Item {
+                    path: clean(&name),
+                    kind,
+                    size: get("size=").and_then(|s| s.parse().ok()),
+                    mtime: time(mtime),
+                    executable: mode & 0o100 != 0,
+                },
+                name,
+            })
+        })
+        .collect())
 }
 
 /// mtree writes special bytes as `\ooo`.
 fn unescape(s: &[u8]) -> OsString {
     let (mut out, mut i) = (Vec::new(), 0);
     while i < s.len() {
-        let octal = (s[i] == b'\\').then(|| s.get(i + 1..i + 4)).flatten()
+        let octal = (s[i] == b'\\')
+            .then(|| s.get(i + 1..i + 4))
+            .flatten()
             .and_then(|o| u8::from_str_radix(std::str::from_utf8(o).ok()?, 8).ok());
         out.push(octal.unwrap_or(s[i]));
         i += if octal.is_some() { 4 } else { 1 };
@@ -202,14 +246,24 @@ impl Job {
         arg.push(&list_path);
         let mut cmd = if tar {
             let mut c = Command::new("bsdtar");
-            c.args(["-xf", "-", "--null", "-C"]).arg(dest).arg("-T").arg(arg).stdin(Stdio::piped()).stdout(Stdio::null());
+            c.args(["-xf", "-", "--null", "-C"])
+                .arg(dest)
+                .arg("-T")
+                .arg(arg)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null());
             c
         } else {
             let mut c = Command::new("7zz");
             let mut out = OsString::from("-o");
             out.push(dest);
-            c.args(["x", "-y", "-p", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"]).arg(out).arg(arg).arg("--").arg(archive)
-                .stdin(Stdio::null()).stdout(Stdio::piped());
+            c.args(["x", "-y", "-p", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"])
+                .arg(out)
+                .arg(arg)
+                .arg("--")
+                .arg(archive)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped());
             c
         };
         let result = self.supervise(&mut cmd, archive);
@@ -302,7 +356,8 @@ mod tests {
         fs::write(src.join(odd), "odd").unwrap();
         fs::write(src.join("top/other.txt"), "other").unwrap();
         std::os::unix::fs::symlink("other.txt", src.join("top/link")).unwrap();
-        let sh = |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
+        let sh =
+            |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
         sh("7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top");
         for name in ["t.7z", "t.zip", "t.tar.gz"] {
             let a = Archive::open(&tmp.join(name)).unwrap();
