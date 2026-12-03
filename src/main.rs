@@ -15,6 +15,25 @@ use std::{
 
 const APP_ID: &str = "dev.eightzip.EightZip";
 
+/// How long a file opened in another application stays available unused. Slow applications read it late.
+const OPENED_IDLE: Duration = Duration::from_secs(60);
+
+/// Whether the default application for `mime` may run the file or install it, such as Wine or `appimage-run`.
+/// Scripts are text, which opens in an editor.
+fn may_run(mime: &str) -> bool {
+    let is = |t: &&str| gio::content_type_is_a(mime, t);
+    let programs = [
+        "application/x-msi",
+        "application/x-wine-extension-msp",
+        "application/x-ms-shortcut",
+        "application/x-mswinurl",
+        "application/x-bat",
+        "application/java-archive",
+        "application/x-java-jnlp-file",
+    ];
+    is(&"application/x-executable") && !is(&"text/plain") || programs.iter().any(is)
+}
+
 /// The payload offered by the current drag and the archive paths it holds.
 type Dragged = Rc<RefCell<Option<(Arc<Payload>, Vec<PathBuf>)>>>;
 
@@ -264,7 +283,7 @@ impl Window {
                 let Some((payload, paths)) = dragged.take() else { return };
                 let Some(archive) = this.archive.borrow().clone() else { return payload.set(Phase::Failed) };
                 payload.set(Phase::Extracting);
-                glib::spawn_future_local(this.clone().serve_drop(archive, payload, paths));
+                glib::spawn_future_local(this.clone().serve(archive, payload, paths, IDLE));
             });
         });
         widget.add_controller(source);
@@ -280,14 +299,24 @@ impl Window {
         };
         payload.set(Phase::Extracting);
         self.shared.opened.borrow_mut().push(payload.clone());
-        glib::spawn_future_local(self.clone().serve_drop(archive, payload.clone(), paths));
+        glib::spawn_future_local(self.clone().serve(archive, payload.clone(), paths, OPENED_IDLE));
         while payload.phase() == Phase::Extracting {
             glib::timeout_future(Duration::from_millis(50)).await;
         }
         if payload.phase() != Phase::Ready {
             return;
         }
-        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(dir.join(path))));
+        let file = gio::File::for_path(dir.join(&path));
+        let (attribute, flags) = (gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE, gio::FileQueryInfoFlags::NONE);
+        let info = match file.query_info_future(attribute, flags, glib::Priority::DEFAULT).await {
+            Ok(info) => info,
+            Err(e) => return self.toast(e.message()),
+        };
+        if info.content_type().is_none_or(|t| may_run(&t)) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            return self.toast(&format!("“{name}” is a program, so it is not opened from the archive"));
+        }
+        let launcher = gtk::FileLauncher::new(Some(&file));
         if let Err(e) = launcher.launch_future(Some(&self.window)).await
             && !e.matches(gtk::DialogError::Dismissed)
         {
@@ -295,8 +324,8 @@ impl Window {
         }
     }
 
-    /// Extracts dropped files, removes them once the target has stopped reading, and again if it returns to them.
-    async fn serve_drop(self: Rc<Self>, archive: Rc<Archive>, payload: Arc<Payload>, paths: Vec<PathBuf>) {
+    /// Extracts dropped or opened files, removes them once unused for `idle`, and again if they are read later.
+    async fn serve(self: Rc<Self>, archive: Rc<Archive>, payload: Arc<Payload>, paths: Vec<PathBuf>, idle: Duration) {
         let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let dropped = version();
         loop {
@@ -308,7 +337,7 @@ impl Window {
                 if payload.phase() == Phase::Failed {
                     return;
                 }
-                if gio::spawn_blocking(move || p.evict(IDLE)).await.unwrap_or(false) {
+                if gio::spawn_blocking(move || p.evict(idle)).await.unwrap_or(false) {
                     break;
                 }
             }
@@ -389,8 +418,11 @@ impl Window {
         });
     }
 
-    /// Asks for the password of the archive at `path`. `None` when cancelled.
+    /// Asks for the password of the archive at `path`. `None` when cancelled or the window is closed.
     async fn ask_password(&self, path: &Path, wrong: bool) -> Option<String> {
+        if !self.window.is_visible() {
+            return None;
+        }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let body = if wrong {
             format!("The password is wrong, or “{name}” is damaged.")
