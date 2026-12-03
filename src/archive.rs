@@ -119,7 +119,7 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     // Formats that hold a single file without its name, such as .xz.
     let has = |key: &str| text.lines().any(|l| l.starts_with(key));
     if has("Packed Size = ") && !has("Path = ") {
-        text = format!("Path = {}\n{text}", default_name(path));
+        text = format!("Path = {}\n{text}", default_name(path)?);
     }
     // 7zz gives files without a time the archive's.
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -159,13 +159,12 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
         .collect())
 }
 
-/// The name 7zz gives a file whose name the archive doesn't store.
-fn default_name(archive: &Path) -> String {
-    let name = archive.file_name().unwrap_or_default().to_string_lossy();
-    match name.rfind('.') {
-        Some(dot @ 1..) => name[..dot].into(),
-        _ => format!("{name}~"),
-    }
+/// The name 7zz gives a file whose name the archive doesn't store. Only its table shows it, in the last column.
+fn default_name(archive: &Path) -> Result<String, String> {
+    let out = run(Command::new("7zz").args(["l", "-spd", "-ba", "-sccUTF-8", "--"]).arg(archive), "")?;
+    let text = String::from_utf8_lossy(&out);
+    let name = text.lines().next().and_then(|l| l.get(53..)).filter(|n| !n.is_empty());
+    name.map(Into::into).ok_or("7zz did not name the file in the archive".into())
 }
 
 fn time(unix: i64) -> SystemTime {
@@ -440,6 +439,10 @@ mod tests {
             ("a.txt.Z", "a.txt", "--compress"),
             ("a.txt.gz", "a.txt", "--gzip"),
             ("no extension", "no extension~", "--xz"),
+            ("trail .xz", "trail", "--xz"),
+            ("b.xz.001", "b", "--xz"),
+            ("foo.001", "foo~", "--xz"),
+            (" naïve.xz", " naïve", "--xz"),
         ] {
             let mut pack = Command::new("bsdtar");
             pack.args(["-cf", name, "--format=raw", filter, "f"]).current_dir(&tmp);
