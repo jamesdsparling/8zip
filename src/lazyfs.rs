@@ -549,16 +549,17 @@ mod tests {
         assert_eq!(fs::metadata(dir.join("untouched")).unwrap().len(), 8, "also when nothing asked for it before");
         assert_eq!(payload.phase(), Phase::Evicted, "`stat` must not extract again");
         let reader = std::thread::spawn({
-            let p = dir.join("d/sized");
-            move || fs::read(p).unwrap()
+            let dir = dir.clone();
+            move || (fs::read(dir.join("untouched")).unwrap(), fs::read(dir.join("d/sized")).unwrap())
         });
         while payload.phase() != Phase::Extracting {
             std::thread::sleep(Duration::from_millis(5));
         }
         fs::create_dir_all(data.join("d")).unwrap();
         fs::write(data.join("d/sized"), "again").unwrap();
+        fs::write(data.join("untouched"), "not seen").unwrap();
         payload.set(Phase::Ready);
-        assert_eq!(reader.join().unwrap(), b"again");
+        assert_eq!(reader.join().unwrap(), (b"not seen".to_vec(), b"again".to_vec()));
 
         let failed = Payload::new(tmp.join("failed"));
         let dir = lazy.publish(&[file("unsized", None)], &failed);
