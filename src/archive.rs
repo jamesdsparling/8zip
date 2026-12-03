@@ -3,12 +3,13 @@ use crate::lazyfs::{Item, Kind};
 use gtk::prelude::FileExt;
 use std::{
     cell::RefCell,
+    collections::HashSet,
     ffi::OsString,
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -39,6 +40,11 @@ fn is_tar(path: &Path) -> bool {
     let is = |e: &str| name.ends_with(e);
     [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
         || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
+}
+
+fn is_xz(path: &Path) -> bool {
+    let mut magic = [0; 6];
+    File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == *b"\xfd7zXZ\0"
 }
 
 /// `./a//b` → `a/b`
@@ -278,7 +284,12 @@ impl Job {
     fn run(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list = Vec::new();
+        let paths: HashSet<&Path> = entries.iter().map(|e| e.item.path.as_path()).collect();
         for e in entries {
+            // bsdtar extracts everything below a listed name, and is slow with a long list.
+            if tar && e.item.path.ancestors().skip(1).any(|a| paths.contains(a)) {
+                continue;
+            }
             // 7zz trims unquoted names.
             if !tar {
                 list.push(b'"');
@@ -335,17 +346,38 @@ impl Job {
             let _ = stderr.read_to_end(&mut text);
             text
         });
-        if is_tar(archive) {
-            self.feed(stdin, archive)?;
-        } else {
+        let fed = if !is_tar(archive) {
             send_password(stdin, password);
-        }
+            Ok(())
+        } else if is_xz(archive) {
+            self.feed_xz(stdin, archive)
+        } else {
+            self.feed(stdin, archive)
+        };
         if let Some(stdout) = stdout {
             self.watch(stdout);
         }
         let errors = errors.join().unwrap_or_default();
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
+        fed?;
         if status.success() { Ok(()) } else { Err(error_text(&errors)) }
+    }
+
+    /// Like `feed`, but 7zz decompresses: bsdtar does it on one thread.
+    fn feed_xz(&self, tar: ChildStdin, archive: &Path) -> Result<(), String> {
+        let mut xz = Command::new("7zz")
+            // More threads read further ahead, which makes the progress too optimistic.
+            .args(["x", "-si", "-txz", "-so", "-mmt=6"])
+            .stdin(Stdio::piped())
+            .stdout(tar)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("7zz: {e}"))?;
+        let fed = self.feed(xz.stdin.take().unwrap(), archive);
+        let status = xz.wait().map_err(|e| e.to_string())?;
+        fed?;
+        // 1 is a warning; no code means bsdtar stopped reading, and its exit status says why.
+        if status.code().is_some_and(|c| c > 1) { Err("The archive is damaged".into()) } else { Ok(()) }
     }
 
     /// Streams the archive to the tool: progress is the share of the archive consumed.
@@ -412,8 +444,10 @@ mod tests {
         std::os::unix::fs::symlink("other.txt", src.join("top/link")).unwrap();
         let sh =
             |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
-        sh("7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top");
-        for name in ["t.7z", "t.zip", "t.tar.gz"] {
+        sh(
+            "7zz a -bso0 -snl ../t.7z top && 7zz a -bso0 -snl ../t.zip top && bsdtar -czf ../t.tar.gz ./top && bsdtar -cJf ../t.tar.xz top",
+        );
+        for name in ["t.7z", "t.zip", "t.tar.gz", "t.tar.xz"] {
             let a = Archive::open(&tmp.join(name), "").unwrap();
             let names = |d: &str| a.children(Path::new(d)).iter().map(|i| i.path.clone()).collect::<Vec<_>>();
             assert_eq!(names(""), [Path::new("top")], "{name}");
@@ -426,8 +460,15 @@ mod tests {
             assert!(!dest.join("top/other.txt").exists(), "{name}");
             assert!(Job::default().extract(&a.path, &a.entries, &dest, "").is_err(), "existing destination");
             assert!(dest.join(odd).exists(), "existing destination must be left alone");
-            assert!(job.fraction() > 0.9 || name != "t.tar.gz");
+            assert!(job.fraction() > 0.9 || !name.starts_with("t.tar"));
         }
+        let mut damaged = fs::read(tmp.join("t.tar.xz")).unwrap();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0xff;
+        fs::write(tmp.join("bad.tar.xz"), damaged).unwrap();
+        let a = Archive::open(&tmp.join("t.tar.xz"), "").unwrap();
+        assert!(Job::default().extract(&tmp.join("bad.tar.xz"), &a.entries, &tmp.join("bad"), "").is_err());
+        assert!(!tmp.join("bad").exists());
         fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
         assert!(Archive::open(&tmp.join("bad.zip"), "").is_err());
         fs::remove_dir_all(tmp).unwrap();
