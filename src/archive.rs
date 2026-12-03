@@ -42,12 +42,19 @@ fn is_tar(path: &Path) -> bool {
         || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
 }
 
-/// Whether an xz file can be decompressed on several threads: its first block then states its sizes.
-fn is_threaded_xz(path: &Path) -> bool {
-    let mut head = [0; 14];
-    File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
-        && head.starts_with(b"\xfd7zXZ\0")
-        && head[13] & 0xc0 == 0xc0
+/// How many threads 7zz gets to decompress an xz file; with fewer than 2, bsdtar is faster. Each thread reads a
+/// block ahead, which costs memory and makes the progress too optimistic, so large blocks get fewer threads.
+fn xz_threads(path: &Path) -> u64 {
+    let mut head = Vec::new();
+    let read = File::open(path).and_then(|f| f.take(32).read_to_end(&mut head));
+    // Only blocks that state both their sizes can be decompressed in parallel.
+    if read.is_err() || !head.starts_with(b"\xfd7zXZ\0") || head.get(13).is_none_or(|flags| flags & 0xc0 != 0xc0) {
+        return 1;
+    }
+    // The compressed and the uncompressed size: 7 bits per byte, lowest first, the last byte without the top bit.
+    let size = head[14..].split_inclusive(|b| b & 0x80 == 0).nth(1);
+    let size = size.map_or(u64::MAX, |n| n.iter().rev().fold(0, |v, b| v << 7 | (b & 0x7f) as u64));
+    ((150 << 20) / size.max(1)).min(6)
 }
 
 /// `./a//b` → `a/b`
@@ -242,6 +249,8 @@ pub struct Job {
     permille: AtomicU32,
     cancelled: AtomicBool,
     child: Mutex<Option<Child>>,
+    /// Feeds `child` when a separate tool decompresses.
+    decompressor: Mutex<Option<Child>>,
     started: Mutex<Option<Instant>>,
     result: Mutex<Option<Result<(), String>>>,
 }
@@ -262,8 +271,10 @@ impl Job {
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
-        if let Some(child) = &mut *self.child.lock().unwrap() {
-            let _ = child.kill();
+        for child in [&self.child, &self.decompressor] {
+            if let Some(child) = &mut *child.lock().unwrap() {
+                let _ = child.kill();
+            }
         }
     }
 
@@ -352,10 +363,11 @@ impl Job {
         let fed = if !is_tar(archive) {
             send_password(stdin, password);
             Ok(())
-        } else if is_threaded_xz(archive) {
-            self.feed_xz(stdin, archive)
         } else {
-            self.feed(stdin, archive)
+            match xz_threads(archive) {
+                threads @ 2.. => self.feed_xz(stdin, archive, threads),
+                _ => self.feed(stdin, archive),
+            }
         };
         if let Some(stdout) = stdout {
             self.watch(stdout);
@@ -367,19 +379,25 @@ impl Job {
     }
 
     /// Like `feed`, but 7zz decompresses: bsdtar does it on one thread.
-    fn feed_xz(&self, tar: ChildStdin, archive: &Path) -> Result<(), String> {
+    fn feed_xz(&self, tar: ChildStdin, archive: &Path, threads: u64) -> Result<(), String> {
         let mut xz = Command::new("7zz")
-            // More threads read further ahead, which makes the progress too optimistic.
-            .args(["x", "-si", "-txz", "-so", "-mmt=6"])
+            .args(["x", "-si", "-txz", "-so", &format!("-mmt={threads}")])
             .stdin(Stdio::piped())
             .stdout(tar)
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("7zz: {e}"))?;
-        let fed = self.feed(xz.stdin.take().unwrap(), archive);
-        let status = xz.wait().map_err(|e| e.to_string())?;
+        let (stdin, mut stderr) = (xz.stdin.take().unwrap(), xz.stderr.take().unwrap());
+        *self.decompressor.lock().unwrap() = Some(xz);
+        if self.is_cancelled() {
+            self.cancel();
+        }
+        let fed = self.feed(stdin, archive);
+        // Ends when 7zz exits: waiting for that with the lock held would block `cancel`.
+        let _ = stderr.read_to_end(&mut Vec::new());
+        let status = self.decompressor.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         fed?;
-        // 1 is a warning; no code means bsdtar stopped reading, and its exit status says why.
+        // 1 is a warning; no code means it was killed or bsdtar stopped reading, whose exit status says why.
         if status.code().is_some_and(|c| c > 1) { Err("The archive is damaged".into()) } else { Ok(()) }
     }
 
@@ -434,6 +452,29 @@ mod tests {
     fn eta() {
         assert_eq!(estimate(Duration::from_secs(10), 0.25), Some(Duration::from_secs(30)));
         assert_eq!(estimate(Duration::from_secs(10), 0.0), None);
+    }
+
+    #[test]
+    fn threads_for_xz() {
+        let path = std::env::temp_dir().join(format!("8zip-xz-{}", std::process::id()));
+        let threads = |flags: u8, mib: u32| {
+            let mut head = b"\xfd7zXZ\0\0\x04\0\0\0\0\x04".to_vec();
+            head.extend([flags, 0x81, 0x01]);
+            let mut size = mib << 20;
+            while size > 0x7f {
+                head.push(size as u8 | 0x80);
+                size >>= 7;
+            }
+            head.push(size as u8);
+            head.resize(40, 0xff);
+            fs::write(&path, head).unwrap();
+            xz_threads(&path)
+        };
+        assert_eq!([1, 24, 48, 192].map(|mib| threads(0xc0, mib)), [6, 6, 3, 0]);
+        assert_eq!(threads(0, 24), 1, "no sizes");
+        fs::write(&path, "short").unwrap();
+        assert_eq!(xz_threads(&path), 1);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
