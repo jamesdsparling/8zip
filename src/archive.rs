@@ -124,6 +124,9 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
         let name = default_name(&text, &table).ok_or("7zz did not name the file in the archive")?;
         text = format!("Path = {name}\n{text}");
     }
+    // gzip records the size of its last member only, modulo 4 GiB.
+    let mut magic = [0; 2];
+    let gzip = File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x1f, 0x8b];
     // 7zz gives files without a time the archive's.
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     Ok(text
@@ -151,7 +154,7 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
                 item: Item {
                     path: clean(&name),
                     kind,
-                    size: get("Size").and_then(|s| s.parse().ok()),
+                    size: get("Size").filter(|_| !gzip).and_then(|s| s.parse().ok()),
                     mtime,
                     executable: mode.contains('x'),
                 },
@@ -471,6 +474,23 @@ mod tests {
             Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
             assert_eq!(fs::read_to_string(dest.join(inside)).unwrap(), "text", "{name}");
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn gzip_size_is_unknown() {
+        let tmp = std::env::temp_dir().join(format!("8zip-gzip-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("f"), "text").unwrap();
+        let mut pack = Command::new("bsdtar");
+        pack.args(["-cf", "one.gz", "--format=raw", "--gzip", "f"]).current_dir(&tmp);
+        assert!(pack.status().unwrap().success());
+        fs::write(tmp.join("two.gz"), fs::read(tmp.join("one.gz")).unwrap().repeat(2)).unwrap();
+        let a = Archive::open(&tmp.join("two.gz"), "").unwrap();
+        assert_eq!(a.entries[0].item.size, None);
+        let dest = tmp.join("out");
+        Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("two")).unwrap(), "texttext");
         fs::remove_dir_all(tmp).unwrap();
     }
 
