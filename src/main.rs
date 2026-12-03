@@ -24,6 +24,8 @@ struct Shared {
     mount: RefCell<Option<LazyFs>>,
     drags: Cell<u32>,
     running: Cell<u32>,
+    /// Files opened in other applications.
+    opened: RefCell<Vec<Arc<Payload>>>,
 }
 
 impl Shared {
@@ -41,11 +43,26 @@ impl Shared {
         Ok(())
     }
 
-    fn busy(&self) -> bool {
-        self.running.get() > 0 || self.mount.borrow().as_ref().is_some_and(LazyFs::in_use)
+    /// Publishes `paths` on the mount and returns the directory holding them. `None` without a mount.
+    fn publish(&self, archive: &Archive, paths: &[PathBuf]) -> Option<(Arc<Payload>, PathBuf)> {
+        let mount = self.mount.borrow();
+        let n = self.drags.replace(self.drags.get() + 1);
+        let payload = Payload::new(Self::cache().join(n.to_string()));
+        // Directories the archive only implies appear through their contents.
+        let items: Vec<Item> = archive.below(paths).into_iter().map(|e| e.item).collect();
+        let dir = mount.as_ref()?.publish(&items, &payload);
+        Some((payload, dir))
     }
 
-    /// Keeps serving dropped files after the last window closes, until the target has finished copying.
+    fn busy(&self) -> bool {
+        // Contents are not evicted while an application has the file open.
+        let open = |p: &Arc<Payload>| matches!(p.phase(), Phase::Extracting | Phase::Ready);
+        self.running.get() > 0
+            || self.mount.borrow().as_ref().is_some_and(LazyFs::in_use)
+            || self.opened.borrow().iter().any(open)
+    }
+
+    /// Keeps serving files after the last window closes, until other applications have finished with them.
     fn linger(self: &Rc<Self>) {
         if self.busy() {
             let (shared, hold) = (self.clone(), RefCell::new(Some(self.app.hold())));
@@ -148,10 +165,12 @@ impl Window {
             glib::DateTime::from_unix_local(unix).and_then(|t| t.format("%x %H:%M")).map_or(String::new(), Into::into)
         });
         let w = this.clone();
-        view.connect_activate(move |_, n| {
-            if let Some(i) = item_of(w.items.item(n)).filter(|i| i.kind == Kind::Dir) {
-                w.show(i.path)
+        view.connect_activate(move |_, n| match item_of(w.items.item(n)) {
+            Some(i) if i.kind == Kind::Dir => w.show(i.path),
+            Some(i) if i.kind == Kind::File => {
+                glib::spawn_future_local(w.clone().launch(i.path));
             }
+            _ => {}
         });
         let w = this.clone();
         this.up.connect_clicked(move |_| {
@@ -233,12 +252,7 @@ impl Window {
                 this.selection.select_item(cell.position(), true);
             }
             let (archive, paths) = (this.archive.borrow().clone()?, this.selected());
-            let mount = this.shared.mount.borrow();
-            let n = this.shared.drags.replace(this.shared.drags.get() + 1);
-            let payload = Payload::new(Shared::cache().join(n.to_string()));
-            // Directories the archive only implies appear through their contents.
-            let items: Vec<Item> = archive.below(&paths).into_iter().map(|e| e.item).collect();
-            let dir = mount.as_ref()?.publish(&items, &payload);
+            let (payload, dir) = this.shared.publish(&archive, &paths)?;
             let files: Vec<gio::File> = paths.iter().map(|p| gio::File::for_path(dir.join(p))).collect();
             *d.borrow_mut() = Some((payload, paths));
             Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()))
@@ -254,6 +268,31 @@ impl Window {
             });
         });
         widget.add_controller(source);
+    }
+
+    /// Opens a file with its default application. It is served read-only from the mount, so the application cannot
+    /// save changes that would be lost.
+    async fn launch(self: Rc<Self>, path: PathBuf) {
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let paths = vec![path.clone()];
+        let Some((payload, dir)) = self.shared.publish(&archive, &paths) else {
+            return self.toast("Opening files is unavailable");
+        };
+        payload.set(Phase::Extracting);
+        self.shared.opened.borrow_mut().push(payload.clone());
+        glib::spawn_future_local(self.clone().serve_drop(archive, payload.clone(), paths));
+        while payload.phase() == Phase::Extracting {
+            glib::timeout_future(Duration::from_millis(50)).await;
+        }
+        if payload.phase() != Phase::Ready {
+            return;
+        }
+        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(dir.join(path))));
+        if let Err(e) = launcher.launch_future(Some(&self.window)).await
+            && !e.matches(gtk::DialogError::Dismissed)
+        {
+            self.toast(e.message());
+        }
     }
 
     /// Extracts dropped files, removes them once the target has stopped reading, and again if it returns to them.
@@ -467,6 +506,7 @@ fn main() -> glib::ExitCode {
         mount: RefCell::default(),
         drags: Cell::default(),
         running: Cell::default(),
+        opened: RefCell::default(),
     });
     let s = shared.clone();
     let error = Rc::new(RefCell::new(None));
