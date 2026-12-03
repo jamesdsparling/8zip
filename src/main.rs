@@ -41,6 +41,15 @@ fn may_run(mime: &str) -> bool {
     is(&"application/x-executable") && !is(&"text/plain") || programs.iter().any(is)
 }
 
+/// `name` with the characters replaced that could break the line or reorder the text around it.
+fn printable(name: &str) -> String {
+    let unsafe_char = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    name.replace(unsafe_char, "\u{fffd}")
+}
+
 /// The payload offered by the current drag and the archive paths it holds.
 type Dragged = Rc<RefCell<Option<(Arc<Payload>, Vec<PathBuf>)>>>;
 
@@ -347,11 +356,12 @@ impl Window {
         if !self.window.is_visible() {
             return false;
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // The name comes from the archive: last, so that it can't push the warning out of view or pose as part of it.
         let body = format!(
-            "“{name}” will open with {}, which may run it as a program. Only open it if you trust where it came \
-             from.\n\nIf it needs other files from the archive, extract it first.",
-            app.display_name()
+            "{} may run this file as a program. Only open it if you trust where it came from.\n\nIf it needs other \
+             files from the archive, extract it first.\n\n{}",
+            app.display_name(),
+            printable(&path.file_name().unwrap_or_default().to_string_lossy())
         );
         let dialog = adw::AlertDialog::builder()
             .heading("Open Program?")
@@ -627,4 +637,18 @@ fn main() -> glib::ExitCode {
         let _ = remove_tree(&Shared::cache());
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn printable_names() {
+        assert_eq!(printable("naïve שלום [x] 日本.exe"), "naïve שלום [x] 日本.exe");
+        assert_eq!(printable("holiday-\u{202e}gpj.nur"), "holiday-\u{fffd}gpj.nur");
+        for c in "\n\r\t\u{7f}\u{85}\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}".chars() {
+            assert_eq!(printable(&format!("a{c}b")), "a\u{fffd}b", "{c:?}");
+        }
+    }
 }
