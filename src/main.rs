@@ -320,8 +320,19 @@ impl Window {
             Err(e) => return self.toast(e.message()),
         };
         if info.content_type().is_none_or(|t| may_run(&t)) {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            return self.toast(&format!("“{name}” is a program: extract it first to open it"));
+            let app = match file.query_default_handler_future(glib::Priority::DEFAULT).await {
+                Ok(app) => app,
+                Err(e) => return self.toast(e.message()),
+            };
+            if !self.confirm_run(&path, &app).await {
+                return;
+            }
+            // Exactly the application that was named, even if the default has changed since.
+            let context = WidgetExt::display(&self.window).app_launch_context();
+            if let Err(e) = app.launch_uris_future(&[&file.uri()], Some(&context)).await {
+                self.toast(e.message());
+            }
+            return;
         }
         let launcher = gtk::FileLauncher::new(Some(&file));
         if let Err(e) = launcher.launch_future(Some(&self.window)).await
@@ -329,6 +340,28 @@ impl Window {
         {
             self.toast(e.message());
         }
+    }
+
+    /// Asks whether to open the file at `path`, which `app` may run or install.
+    async fn confirm_run(&self, path: &Path, app: &gio::AppInfo) -> bool {
+        if !self.window.is_visible() {
+            return false;
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let body = format!(
+            "“{name}” will open with {}, which may run it as a program. Only open it if you trust where it came \
+             from.\n\nIf it needs other files from the archive, extract it first.",
+            app.display_name()
+        );
+        let dialog = adw::AlertDialog::builder()
+            .heading("Open Program?")
+            .body(body)
+            .close_response("cancel")
+            .default_response("cancel")
+            .build();
+        dialog.add_responses(&[("cancel", "_Cancel"), ("open", "_Open")]);
+        dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
+        dialog.choose_future(Some(&self.window)).await == "open"
     }
 
     /// Extracts dropped or opened files, removes them once unused for `idle`, and again if they are read later.
