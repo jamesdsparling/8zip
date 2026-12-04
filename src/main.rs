@@ -6,6 +6,7 @@ use eightzip::{
 use gtk::{gdk, gio, glib};
 use std::{
     cell::{Cell, RefCell},
+    cmp::Ordering,
     collections::{BTreeSet, HashMap},
     ops::ControlFlow,
     path::{Path, PathBuf},
@@ -135,11 +136,25 @@ struct Window {
     archive: RefCell<Option<Rc<Archive>>>,
     dir: RefCell<PathBuf>,
     /// How many items each folder in the list holds.
-    counts: RefCell<HashMap<PathBuf, usize>>,
+    counts: RefCell<HashMap<PathBuf, u64>>,
 }
 
 fn item_of(object: Option<glib::Object>) -> Option<Item> {
     Some(object?.downcast::<glib::BoxedAnyObject>().ok()?.borrow::<Item>().clone())
+}
+
+/// A sorter for the items of the list.
+fn sorter(compare: impl Fn(&Item, &Item) -> Ordering + 'static) -> gtk::CustomSorter {
+    gtk::CustomSorter::new(move |a, b| {
+        let item = |o: &glib::Object| o.downcast_ref::<glib::BoxedAnyObject>().unwrap().clone();
+        compare(&item(a).borrow(), &item(b).borrow()).into()
+    })
+}
+
+/// Ignores case, like `Archive::children`.
+fn compare_names(a: &Item, b: &Item) -> Ordering {
+    let (a, b) = (a.path.to_string_lossy(), b.path.to_string_lossy());
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 fn button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -237,8 +252,12 @@ fn path_button(name: &str, root: Option<(glib::GString, gio::Icon)>, current: bo
 impl Window {
     fn new(shared: &Rc<Shared>) -> Rc<Self> {
         let items = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let selection = gtk::MultiSelection::new(Some(items.clone()));
-        let view = gtk::ColumnView::builder().model(&selection).enable_rubberband(true).build();
+        let view = gtk::ColumnView::builder().enable_rubberband(true).build();
+        // Folders stay first when the order of a column is reversed.
+        let order = gtk::MultiSorter::new();
+        order.append(sorter(|a, b| (a.kind != Kind::Dir).cmp(&(b.kind != Kind::Dir))));
+        order.append(view.sorter().unwrap());
+        let selection = gtk::MultiSelection::new(Some(gtk::SortListModel::new(Some(items.clone()), Some(order))));
         let (open, up, extract) = (
             button("document-open-symbolic", "Open Archive"),
             button("go-up-symbolic", "Parent Folder"),
@@ -321,22 +340,44 @@ impl Window {
             dir: RefCell::default(),
             counts: RefCell::default(),
         });
-        this.column(&view, "Name", true, 0.0, |_, i| i.path.file_name().unwrap_or_default().to_string_lossy().into());
-        this.column(&view, "Size", false, 0.0, |w, i| match (&i.kind, i.size) {
-            (Kind::File, Some(size)) => glib::format_size(size).into(),
-            (Kind::Dir, _) if w.nautilus() => match w.counts.borrow().get(&i.path).copied().unwrap_or(0) {
-                1 => "1 item".into(),
-                n => format!("{n} items"),
+        this.column(
+            &view,
+            "Name",
+            true,
+            0.0,
+            |_, a, b| compare_names(a, b),
+            |_, i| i.path.file_name().unwrap_or_default().to_string_lossy().into(),
+        );
+        view.sort_by_column(view.columns().item(0).and_downcast_ref(), gtk::SortType::Ascending);
+        this.column(
+            &view,
+            "Size",
+            false,
+            0.0,
+            |w, a, b| w.size(a).cmp(&w.size(b)),
+            |w, i| match (&i.kind, i.size) {
+                (Kind::File, Some(size)) => glib::format_size(size).into(),
+                (Kind::Dir, _) if w.nautilus() => match w.size(i) {
+                    1 => "1 item".into(),
+                    n => format!("{n} items"),
+                },
+                _ => String::new(),
             },
-            _ => String::new(),
-        });
-        this.column(&view, "Modified", false, 1.0, |w, i| {
-            let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            let Ok(time) = glib::DateTime::from_unix_local(unix) else { return String::new() };
-            let relative = || relative_date(&time, &glib::DateTime::now_local().ok()?);
-            let relative = if w.nautilus() { relative() } else { None };
-            relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
-        });
+        );
+        this.column(
+            &view,
+            "Modified",
+            false,
+            1.0,
+            |_, a, b| a.mtime.cmp(&b.mtime),
+            |w, i| {
+                let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                let Ok(time) = glib::DateTime::from_unix_local(unix) else { return String::new() };
+                let relative = || relative_date(&time, &glib::DateTime::now_local().ok()?);
+                let relative = if w.nautilus() { relative() } else { None };
+                relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
+            },
+        );
         let (w, v) = (Rc::downgrade(&this), view.downgrade());
         let restyle = move || {
             let (Some(w), Some(view)) = (w.upgrade(), v.upgrade()) else { return };
@@ -351,8 +392,15 @@ impl Window {
         };
         restyle();
         shared.app.connect_action_state_changed(Some(NAUTILUS_STYLE), move |_, _, _| restyle());
+        // GTK would keep the row at the top in view, wherever it moves to.
+        let v = view.downgrade();
+        view.sorter().unwrap().connect_changed(move |_, _| {
+            if let Some(view) = v.upgrade().filter(|v| v.model().is_some_and(|m| m.n_items() > 0)) {
+                view.scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
+            }
+        });
         let w = this.clone();
-        view.connect_activate(move |_, n| match item_of(w.items.item(n)) {
+        view.connect_activate(move |_, n| match item_of(w.selection.item(n)) {
             Some(i) if i.kind == Kind::Dir => w.show(i.path),
             Some(i) if i.kind == Kind::File => {
                 glib::spawn_future_local(w.clone().launch(i.path));
@@ -398,6 +446,7 @@ impl Window {
         title: &str,
         main: bool,
         xalign: f32,
+        compare: fn(&Self, &Item, &Item) -> Ordering,
         text: fn(&Self, &Item) -> String,
     ) {
         let factory = gtk::SignalListItemFactory::new();
@@ -432,9 +481,24 @@ impl Window {
             label.set_xalign(if this.nautilus() { xalign } else { 0.0 });
             label.set_label(&text(&this, &item));
         });
+        let this = self.clone();
         view.append_column(
-            &gtk::ColumnViewColumn::builder().title(title).factory(&factory).expand(main).resizable(true).build(),
+            &gtk::ColumnViewColumn::builder()
+                .title(title)
+                .factory(&factory)
+                .sorter(&sorter(move |a, b| compare(&this, a, b)))
+                .expand(main)
+                .resizable(true)
+                .build(),
         );
+    }
+
+    /// The size of a file, or how many items a folder in the list holds.
+    fn size(&self, item: &Item) -> u64 {
+        match item.kind {
+            Kind::Dir => self.counts.borrow().get(&item.path).copied().unwrap_or(0),
+            _ => item.size.unwrap_or(0),
+        }
     }
 
     /// Whether the list looks like the one in Nautilus.
@@ -444,7 +508,7 @@ impl Window {
 
     fn selected(&self) -> Vec<PathBuf> {
         let set = self.selection.selection();
-        (0..set.size()).filter_map(|n| Some(item_of(self.items.item(set.nth(n as u32)))?.path)).collect()
+        (0..set.size()).filter_map(|n| Some(item_of(self.selection.item(set.nth(n as u32)))?.path)).collect()
     }
 
     /// Drags out the selection from anywhere in a selected row, and from the icon and name (in the `main` column) of
@@ -704,7 +768,8 @@ impl Window {
             return self.show(path.into());
         };
         self.show(parent.into());
-        let position = (0..self.items.n_items()).find(|n| item_of(self.items.item(*n)).is_some_and(|i| i.path == path));
+        let position =
+            (0..self.selection.n_items()).find(|n| item_of(self.selection.item(*n)).is_some_and(|i| i.path == path));
         if let Some(n) = position {
             self.view.scroll_to(n, None, gtk::ListScrollFlags::SELECT | gtk::ListScrollFlags::FOCUS, None);
         }
