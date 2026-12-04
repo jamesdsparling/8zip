@@ -611,15 +611,17 @@ impl Window {
         self.entry.connect_activate(move |entry| {
             let text = entry.text();
             w.close_entry();
+            let base = w.location().unwrap_or_else(glib::home_dir);
+            // The text can differ from the path it shows, such as for a name that isn't UTF-8.
+            let unchanged = base.to_string_lossy() == text.as_str();
             let text = text.trim();
-            if text.is_empty() {
+            if unchanged || text.is_empty() {
                 return;
             }
             let text = match text.strip_prefix('~') {
                 Some(rest) if rest.is_empty() || rest.starts_with('/') => glib::home_dir().display().to_string() + rest,
                 _ => text.into(),
             };
-            let base = w.location().unwrap_or_else(glib::home_dir);
             match gio::File::for_commandline_arg_and_cwd(&text, base).path() {
                 Some(path) => _ = glib::spawn_future_local(w.clone().go(path)),
                 None => w.toast("Only local archives can be opened"),
@@ -751,10 +753,15 @@ impl Window {
             match opened {
                 Ok(archive) => {
                     this.extract.set_sensitive(true);
-                    *this.archive.borrow_mut() = Some(Rc::new(archive));
+                    let archive = Rc::new(archive);
+                    *this.archive.borrow_mut() = Some(archive.clone());
                     this.reveal(&inside);
                     if extract_here && this.extract_to(path.parent().unwrap_or(Path::new("/"))).await {
-                        this.window.close();
+                        // Unless another archive was opened meanwhile, or is being opened.
+                        let shown = this.archive.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, &archive));
+                        if shown && this.stack.visible_child_name().as_deref() == Some("list") {
+                            this.window.close();
+                        }
                     }
                 }
                 Err(e) => {
