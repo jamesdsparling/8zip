@@ -55,6 +55,14 @@ fn printable(name: &str) -> String {
     name.replace(unsafe_char, "\u{fffd}")
 }
 
+/// Tells that `links` were left out of a drop. Short, as a narrow window cuts off the end.
+fn not_copied(links: &[Item]) -> String {
+    let name = |i: &Item| printable(&i.path.file_name().unwrap_or_default().to_string_lossy());
+    let names: Vec<String> = links.iter().take(3).map(name).collect();
+    let (s, more) = (if links.len() == 1 { "" } else { "s" }, if links.len() > names.len() { ", …" } else { "" });
+    format!("{} link{s} not copied: {}{more}", links.len(), names.join(", "))
+}
+
 /// The payload offered by the current drag and the archive paths it holds.
 type Dragged = Rc<RefCell<Option<(Arc<Payload>, Vec<PathBuf>)>>>;
 
@@ -64,16 +72,16 @@ glib::wrapper! {
 }
 
 impl Offer {
-    fn new(files: gdk::ContentProvider, links: Vec<String>) -> Self {
+    fn new(files: gdk::ContentProvider, not_copied: String) -> Self {
         let offer: Self = glib::Object::new();
         let _ = offer.imp().files.set(files);
-        offer.imp().links.replace(links);
+        offer.imp().not_copied.replace(not_copied);
         offer
     }
 
-    /// Takes the names of the links that the target which asked last didn't get.
-    fn left_out(&self) -> Vec<String> {
-        if self.imp().portal.get() { self.imp().links.take() } else { Vec::new() }
+    /// What to tell if the target that asked last didn't get the links.
+    fn not_copied(&self) -> Option<String> {
+        self.imp().portal.get().then(|| self.imp().not_copied.take()).filter(|text| !text.is_empty())
     }
 }
 
@@ -87,7 +95,8 @@ mod offer {
     #[derive(Default)]
     pub struct Offer {
         pub files: OnceCell<gdk::ContentProvider>,
-        pub links: RefCell<Vec<String>>,
+        /// Empty without links.
+        pub not_copied: RefCell<String>,
         /// Whether the last request was for the list without links.
         pub portal: Cell<bool>,
     }
@@ -680,12 +689,11 @@ impl Window {
                 if others.is_empty() {
                     uris
                 } else {
-                    let name = |i: &Item| printable(&i.path.file_name().unwrap_or_default().to_string_lossy());
                     let others = copies.unwrap_or_else(|| others.iter().map(|p| dir.join(p)).collect());
                     let others: Vec<gio::File> = others.iter().map(gio::File::for_path).collect();
                     Offer::new(
                         gdk::ContentProvider::new_union(&[uris, list(&others)]),
-                        links.iter().map(name).collect(),
+                        if links.is_empty() { String::new() } else { not_copied(&links) },
                     )
                     .upcast()
                 }
@@ -700,14 +708,10 @@ impl Window {
                 if let Some(mount) = shared.mount.borrow().as_ref() {
                     mount.unpublish(&payload);
                 }
-            } else if let (Some(this), Ok(offer)) = (this.upgrade(), drag.content().downcast::<Offer>()) {
-                let names = offer.left_out();
-                if !names.is_empty() {
-                    this.toast(&format!(
-                        "Not copied, as the other application can't receive links: {}",
-                        names.join(", ")
-                    ));
-                }
+            } else if let (Some(this), Ok(offer)) = (this.upgrade(), drag.content().downcast::<Offer>())
+                && let Some(text) = offer.not_copied()
+            {
+                this.toast(&text);
             }
         });
         let this = Rc::downgrade(self);
@@ -1401,7 +1405,7 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{glib, name_key, printable, relative_date};
+    use super::*;
 
     #[test]
     fn relative_dates() {
@@ -1430,6 +1434,21 @@ mod tests {
         names.sort();
         names.sort_by_key(|n| name_key(n));
         assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn links_not_copied() {
+        let link = |n: &str| Item {
+            path: Path::new("d").join(n),
+            kind: Kind::Symlink,
+            size: None,
+            mtime: std::time::SystemTime::now(),
+            executable: false,
+        };
+        let links: Vec<Item> = ["a", "b", "c", "d"].map(link).into();
+        assert_eq!(not_copied(&links[..1]), "1 link not copied: a");
+        assert_eq!(not_copied(&links[..3]), "3 links not copied: a, b, c");
+        assert_eq!(not_copied(&links), "4 links not copied: a, b, c, …");
     }
 
     #[test]
