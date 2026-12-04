@@ -264,7 +264,8 @@ impl Fs {
             .and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
         payload.acquire();
-        let ready = payload.readable(&path);
+        // Not `readable`: a failed extraction can take that back, and this thread must never wait.
+        let ready = payload.phase() == Phase::Ready;
         let fs = self.clone();
         let answer = move || {
             let mut data = None;
@@ -527,6 +528,47 @@ mod tests {
         assert!(outside.join("kept").exists());
         assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o555, "symlinks are not followed");
         remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn complete_files_are_served_during_the_extraction() {
+        let tmp = std::env::temp_dir().join(format!("8zip-test-early-{}", std::process::id()));
+        let (data, mnt) = (tmp.join("data"), tmp.join("mnt"));
+        fs::create_dir_all(&data).unwrap();
+        let lazy = LazyFs::mount(&mnt).unwrap();
+        let payload = Payload::new(data.clone());
+        let item = |p: &str, size| Item {
+            path: p.into(),
+            kind: Kind::File,
+            size,
+            mtime: SystemTime::now(),
+            executable: false,
+        };
+        let items = [item("sized", Some(5)), item("unsized", None), item("partial", Some(5)), item("retried", Some(5))];
+        let dir = lazy.publish(&items, &payload);
+        payload.set(Phase::Extracting);
+        for (name, text) in [("sized", "hello"), ("unsized", "unknown"), ("partial", "he"), ("retried", "first")] {
+            fs::write(data.join(name), text).unwrap();
+        }
+        items.iter().for_each(|i| payload.complete(i));
+        assert_eq!(fs::read(dir.join("sized")).unwrap(), b"hello");
+        assert_eq!(fs::metadata(dir.join("unsized")).unwrap().len(), 7);
+        assert_eq!(fs::read(dir.join("unsized")).unwrap(), b"unknown");
+
+        // A failed attempt takes back what it extracted.
+        payload.retract();
+        let readers = ["partial", "retried"].map(|name| {
+            let path = dir.join(name);
+            std::thread::spawn(move || fs::read(path).unwrap())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(readers.iter().all(|r| !r.is_finished()));
+        fs::write(data.join("partial"), "whole").unwrap();
+        fs::write(data.join("retried"), "again").unwrap();
+        payload.set(Phase::Ready);
+        assert_eq!(readers.map(|r| r.join().unwrap()), [b"whole", b"again"]);
+        drop(lazy);
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
