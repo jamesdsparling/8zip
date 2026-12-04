@@ -46,6 +46,15 @@ fn may_run(mime: &str) -> bool {
     is(&"application/x-executable") && !is(&"text/plain") || programs.iter().any(is)
 }
 
+/// What to call the folder for the files from `archive`: its name without the extensions.
+fn folder_name(archive: &Path) -> String {
+    let name = archive.file_name().unwrap_or_default().to_string_lossy();
+    let is_split = |n: &&str| is_tar(archive) || [".7z", ".zip"].iter().any(|e| n.to_lowercase().ends_with(e));
+    let name = name.strip_suffix(".001").filter(is_split).unwrap_or(&name);
+    let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(name, |s| s.0), |s| s.0);
+    if stem.is_empty() { "archive".into() } else { stem.into() }
+}
+
 /// `name` with the characters replaced that could break the line or reorder the text around it.
 fn printable(name: &str) -> String {
     let unsafe_char = |c: char| {
@@ -1105,17 +1114,21 @@ impl Window {
     /// Extracts `paths` (everything when empty) into `parent`: a single item as it is, several in a new folder named
     /// after the archive. Returns whether it succeeded.
     async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path) -> bool {
-        let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let name = name.strip_suffix(".001").filter(|_| is_tar(&archive.path)).unwrap_or(&name);
-        let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(name, |s| s.0), |s| s.0);
-        let stem = if stem.is_empty() { "archive" } else { stem };
         // The tools drop the `/` of absolute names.
         let depth =
             paths.first().map_or(0, |p| p.strip_prefix("/").unwrap_or(p).components().count().saturating_sub(1));
         let tmp = || parent.join(format!(".8zip-{}", glib::uuid_string_random()));
         let Some((tmp, cut_off)) = self.extract(archive, paths, tmp, None).await else { return false };
-        match place(&tmp, depth, stem.as_ref()) {
+        let placed = place(&tmp, depth, folder_name(&archive.path).as_ref());
+        match &placed {
             Ok(dest) => self.toast(&format!("Extracted to {}", dest.display())),
+            Err(e) if tmp.exists() => {
+                let body = format!(
+                    "The extracted files are in the hidden folder “{}”.\n\n{e}",
+                    printable(&tmp.to_string_lossy())
+                );
+                self.warn("Could Not Move Extracted Files", &body).await;
+            }
             Err(e) => {
                 self.toast(&e.to_string());
                 return false;
@@ -1124,7 +1137,7 @@ impl Window {
         if cut_off {
             self.warn_cut_off(&archive.path).await;
         }
-        true
+        placed.is_ok()
     }
 
     /// Tells that files may be missing from the archive at `path`, until the user closes the message.
@@ -1133,7 +1146,12 @@ impl Window {
             "“{}” has no end marker. It may have been cut off, so some files may be missing.",
             printable(&path.file_name().unwrap_or_default().to_string_lossy())
         );
-        let dialog = adw::AlertDialog::builder().heading("Archive May Be Incomplete").body(body).build();
+        self.warn("Archive May Be Incomplete", &body).await;
+    }
+
+    /// Shows a message until the user closes it.
+    async fn warn(&self, heading: &str, body: &str) {
+        let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
         dialog.add_response("close", "_Close");
         // After a drag the window may be closed already: then the dialog gets one of its own.
         let _hold = self.shared.app.hold();
@@ -1410,6 +1428,21 @@ fn main() -> glib::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_names() {
+        for (archive, name) in [
+            ("a.7z", "a"),
+            ("a.7z.001", "a"),
+            ("a.b.ZIP.001", "a.b"),
+            ("a.tar.gz.001", "a"),
+            ("a.tgz.001", "a"),
+            ("a.b.001", "a.b"),
+            (".zip", "archive"),
+        ] {
+            assert_eq!(folder_name(Path::new(archive)), name, "{archive}");
+        }
+    }
 
     #[test]
     fn relative_dates() {

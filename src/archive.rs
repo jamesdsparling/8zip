@@ -1352,33 +1352,28 @@ impl Job {
 }
 
 /// Moves what was extracted into the temporary directory `tmp` next to it, and removes `tmp`. A single item moves as it
-/// is, several in a directory called `name`. Both are looked for `depth` directories down. Returns the new path.
+/// is, several in a directory called `name`. Both are looked for `depth` directories down. Returns the new path. On
+/// failure, `tmp` stays with everything in it.
 pub fn place(tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
     place_with(rename_new, tmp, depth, name)
 }
 
 /// `rename` must never replace anything. Some file systems, such as NFS, can't do that: there, a single file stays in a
-/// directory called `name`.
+/// directory called `name`, as does any item that can't be moved.
 fn place_with(rename: Rename, tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
-    let result = (|| {
-        let mut root = tmp.to_owned();
-        for _ in 0..depth {
-            match only_child(&root)? {
-                Some(dir) if dir.symlink_metadata()?.is_dir() => root = dir,
-                _ => break,
-            }
+    let mut root = tmp.to_owned();
+    for _ in 0..depth {
+        match only_child(&root)? {
+            Some(dir) if dir.symlink_metadata()?.is_dir() => root = dir,
+            _ => break,
         }
-        let parent = tmp.parent().unwrap_or(Path::new("/"));
-        if let Some(item) = only_child(&root)? {
-            match move_to_free(rename, &item, parent, item.file_name().unwrap_or(name)) {
-                Err(e) if unsupported(&e) => {}
-                result => return result,
-            }
-        }
-        move_to_free(rename, &root, parent, name)
-    })();
+    }
+    let parent = tmp.parent().unwrap_or(Path::new("/"));
+    let single = only_child(&root)?;
+    let moved = single.and_then(|i| move_to_free(rename, &i, parent, i.file_name().unwrap_or(name)).ok());
+    let placed = moved.map_or_else(|| move_to_free(rename, &root, parent, name), Ok)?;
     let _ = remove_tree(tmp);
-    result
+    Ok(placed)
 }
 
 fn only_child(dir: &Path) -> io::Result<Option<PathBuf>> {
@@ -1387,12 +1382,12 @@ fn only_child(dir: &Path) -> io::Result<Option<PathBuf>> {
     Ok(first.filter(|_| entries.next().is_none()).map(|e| e.path()))
 }
 
-/// Moves `from` into `parent` as `name`, or as `name (2)` and so on when that is taken.
+/// Moves `from` into `parent` as `name`, or as `name (2)` and so on when that is taken. Shortens names that get too long.
 fn move_to_free(rename: Rename, from: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
     let meta = from.symlink_metadata()?;
-    let (stem, extension) = match Path::new(name).extension() {
-        Some(e) if !meta.is_dir() => (Path::new(name).file_stem().unwrap_or(name), Some(e)),
-        _ => (name, None),
+    let (mut stem, mut extension) = match Path::new(name).extension() {
+        Some(e) if !meta.is_dir() => (Path::new(name).file_stem().unwrap_or(name).to_owned(), Some(e.to_owned())),
+        _ => (name.to_owned(), None),
     };
     // A read-only directory can't move to another parent. Some file systems refuse to change permissions; the move then
     // shows whether that matters.
@@ -1401,12 +1396,13 @@ fn move_to_free(rename: Rename, from: &Path, parent: &Path, name: &OsStr) -> io:
     if locked {
         let _ = fs::set_permissions(from, fs::Permissions::from_mode(mode.mode() | 0o700));
     }
-    for n in 1.. {
-        let mut free = stem.to_owned();
+    let mut n = 1;
+    loop {
+        let mut free = stem.clone();
         if n > 1 {
             free.push(format!(" ({n})"));
         }
-        if let Some(e) = extension {
+        if let Some(e) = &extension {
             free.push(".");
             free.push(e);
         }
@@ -1418,18 +1414,25 @@ fn move_to_free(rename: Rename, from: &Path, parent: &Path, name: &OsStr) -> io:
             }
             result => result,
         };
+        let longest = extension.as_mut().filter(|e| e.len() > stem.len()).unwrap_or(&mut stem);
         match moved {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-            Ok(()) => {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(e) if e.kind() == ErrorKind::InvalidFilename && longest.len() > 1 => shorten(longest),
+            result => {
                 if locked {
-                    let _ = fs::set_permissions(&to, mode);
+                    let _ = fs::set_permissions(if result.is_ok() { &to } else { from }, mode);
                 }
-                return Ok(to);
+                return result.map(|()| to);
             }
         }
     }
-    unreachable!()
+}
+
+/// Removes the last character.
+fn shorten(name: &mut OsString) {
+    let mut bytes = std::mem::take(name).into_vec();
+    while bytes.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+    *name = OsString::from_vec(bytes);
 }
 
 type Rename = fn(&Path, &Path) -> io::Result<()>;
@@ -2203,6 +2206,47 @@ mod tests {
         let placed = place(&tmp.join(".part"), 0, OsStr::new("a")).unwrap();
         assert_eq!(placed, tmp.join("locked"));
         assert_eq!(placed.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn place_long_names() {
+        let tmp = std::env::temp_dir().join(format!("8zip-long-{}", std::process::id()));
+        let part = tmp.join(".part");
+        let long = "é".repeat(125);
+        for (name, expected) in [
+            (format!("{long}.txt"), format!("{} (2).txt", "é".repeat(123))),
+            (format!("a.{long}"), format!("a (2).{}", "é".repeat(124))),
+        ] {
+            fs::create_dir_all(&part).unwrap();
+            fs::write(tmp.join(&name), "mine").unwrap();
+            fs::write(part.join(&name), "new").unwrap();
+            assert_eq!(place(&part, 0, OsStr::new("a")).unwrap(), tmp.join(expected));
+            assert_eq!(fs::read_to_string(tmp.join(&name)).unwrap(), "mine");
+            assert!(!part.exists());
+        }
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn place_keeps_files_on_failure() {
+        let tmp = std::env::temp_dir().join(format!("8zip-unplaced-{}", std::process::id()));
+        let part = tmp.join(".part");
+        let locked = part.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("f"), "new").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let denied = |_: &Path, _: &Path| Err(ErrorKind::PermissionDenied.into());
+        assert!(place_with(denied, &part, 0, OsStr::new("a")).is_err());
+        assert_eq!(fs::read_to_string(locked.join("f")).unwrap(), "new");
+        assert_eq!(locked.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        // Only the item itself can't be moved.
+        let only_folders = |from: &Path, to: &Path| match from.ends_with("locked") {
+            true => Err(ErrorKind::PermissionDenied.into()),
+            false => rename_new(from, to),
+        };
+        assert_eq!(place_with(only_folders, &part, 0, OsStr::new("a")).unwrap(), tmp.join("a"));
+        assert_eq!(fs::read_to_string(tmp.join("a/locked/f")).unwrap(), "new");
         remove_tree(&tmp).unwrap();
     }
 
