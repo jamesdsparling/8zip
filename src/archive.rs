@@ -32,6 +32,9 @@ const CANNOT_OPEN: &str = "Cannot open encrypted archive. Wrong password?";
 const REFUSED: [&str; 2] =
     ["ERROR: Dangerous link path was ignored : ", "ERROR: Dangerous link via another link was ignored : "];
 
+const DAMAGED: &str = "The archive is damaged";
+const DAMAGED_SPLIT: &str =
+    "The archive is damaged or a part is missing. All parts of a split archive must be in the same folder";
 const LATER_PART: &str = "This is a later part of a split archive. All parts must be in the same folder";
 
 #[derive(Clone, Debug)]
@@ -66,8 +69,8 @@ pub fn is_tar(path: &Path) -> bool {
             .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar"].into_iter().any(is))
 }
 
-/// The files that hold the tar archive at `path`: for the first part of a split one (`.tar.001`, `.tar.gz.001`), all parts up
-/// to a missing one.
+/// The files that hold the tar archive at `path`: for the first part of a split one (`.tar.001`, `.tar.gz.001`), all
+/// parts up to a missing one.
 fn parts(path: &Path) -> Vec<PathBuf> {
     let mut parts = vec![path.to_owned()];
     if path.extension().is_some_and(|e| e == "001") {
@@ -78,6 +81,21 @@ fn parts(path: &Path) -> Vec<PathBuf> {
 
 fn total_size(parts: &[PathBuf]) -> Result<u64, String> {
     parts.iter().map(|p| fs::metadata(p).map(|m| m.len())).sum::<io::Result<u64>>().map_err(|e| e.to_string())
+}
+
+/// `error` from reading the tar archive at `path`, or that a part can be missing when that is split and damaged.
+fn tar_error(path: &Path, error: String, listing: bool) -> String {
+    let split = is_tar(path) && path.extension().is_some_and(|e| e == "001");
+    // Also when the program that bsdtar needs for some compressions is not installed.
+    let program_failed =
+        error.contains("bsdtar: Child process exited") || error.contains("archive: Child process exited");
+    // Extracting also fails for other reasons, such as a full disk.
+    let damage = listing
+        || error == DAMAGED
+        || error.starts_with("bsdtar: Error opening archive: ")
+        || error.contains(": Truncated tar archive")
+        || error.contains(": Damaged tar archive");
+    if split && damage && !program_failed { DAMAGED_SPLIT.into() } else { error }
 }
 
 fn ends_with_zero(path: &Path) -> bool {
@@ -776,8 +794,8 @@ impl Job {
     /// Runs `cmd` with the contents of the tar archive at `path` as its input.
     fn read_tar(&self, cmd: &mut Command, path: &Path) -> Result<Output, String> {
         let parts = parts(path);
-        // For the others, bsdtar itself is as fast or faster. But it fails on zeros after zstd data, which it adds itself
-        // when its output is piped, such as to `split`.
+        // For the others, bsdtar itself is as fast or faster. But it fails on zeros after zstd data, which it adds
+        // itself when its output is piped, such as to `split`.
         let kind = compression(path).filter(|k| match *k {
             "bzip2" => true,
             "xz" => xz_threads(path) > 1,
@@ -817,8 +835,8 @@ impl Job {
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         let (stdout, stderr) = (stdout.map_err(|e| e.to_string())?, stderr.map_err(|e| e.to_string())?);
         let out = Output { status, stdout, stderr };
-        fed?;
-        if out.status.success() { Ok(out) } else { Err(error_text(&out.stderr)) }
+        fed.map_err(|e| tar_error(path, e, false))?;
+        if out.status.success() { Ok(out) } else { Err(tar_error(path, error_text(&out.stderr), true)) }
     }
 
     /// Extracts `entries` (everything when empty) into the new directory `dest`; refuses an existing one, so nothing is
@@ -828,6 +846,7 @@ impl Job {
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
         let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
             let mut result = self.run(archive, entries, dest, password).and_then(|()| self.check_end(archive));
+            result = result.map_err(|e| tar_error(archive, e, false));
             if !is_tar(archive) {
                 // Also after a failure, as the intact files can be kept.
                 result = result.and(restore_links(dest).map_err(|e| e.to_string()));
@@ -1021,7 +1040,7 @@ impl Job {
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         fed?;
         if errors.ends_with(SKIPPED) {
-            return Err("The archive is damaged".into());
+            return Err(DAMAGED.into());
         }
         if status.success() {
             return Ok(());
@@ -1170,7 +1189,7 @@ impl Job {
             if let Some(block) = line.strip_prefix("tar: A lone zero block at ") {
                 // Counted from 1, so this is where the block ends.
                 if block.parse::<u64>().is_ok_and(|b| b * 512 < size) {
-                    return Err("The archive is damaged".into());
+                    return Err(DAMAGED.into());
                 }
                 self.cut_off.store(true, Relaxed);
             } else if line.starts_with("tar: Terminating zero blocks missing at ") {
@@ -1228,7 +1247,7 @@ impl Job {
         // damaged start looks like padding too: then the end-of-archive marker, 1024 zeros, is missing.
         let padded = zeros >= 1024
             && String::from_utf8_lossy(&errors).contains("There are some data after the end of the payload data");
-        if status.code().is_none_or(|c| c > 1) && !padded { Err("The archive is damaged".into()) } else { Ok(()) }
+        if status.code().is_none_or(|c| c > 1) && !padded { Err(DAMAGED.into()) } else { Ok(()) }
     }
 
     /// Streams the archive to the tool: progress is the share of the archive consumed.
@@ -2869,9 +2888,14 @@ mod tests {
         for name in ["one", "two"] {
             fs::write(tmp.join(name), &random).unwrap();
         }
-        for (ext, filter) in
-            [("tar.gz", "--gzip"), ("tgz", "--gzip"), ("tar.xz", "--xz"), ("tar.zst", "--zstd"), ("tar.bz2", "--bzip2")]
-        {
+        for (ext, filter) in [
+            ("tar", "--format=ustar"),
+            ("tar.gz", "--gzip"),
+            ("tgz", "--gzip"),
+            ("tar.xz", "--xz"),
+            ("tar.zst", "--zstd"),
+            ("tar.bz2", "--bzip2"),
+        ] {
             // Piped, so bsdtar adds zeros after the compressed data.
             let pack =
                 Command::new("bsdtar").args(["-cf", "-", filter, "one", "two"]).current_dir(&tmp).output().unwrap();
@@ -2896,7 +2920,9 @@ mod tests {
                 );
             }
             fs::remove_file(dir.join(format!("t.{ext}.003"))).unwrap();
-            assert!(Job::default().extract(&a.path, &[], &dir.join("cut"), "").is_err(), "{ext}");
+            let missing = Err(DAMAGED_SPLIT.to_string());
+            assert_eq!(Archive::open(&a.path, "").map(|_| ()), missing, "{ext}");
+            assert_eq!(Job::default().extract(&a.path, &[], &dir.join("cut"), ""), missing, "{ext}");
         }
         fs::remove_dir_all(tmp).unwrap();
     }

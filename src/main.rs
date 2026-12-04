@@ -1106,7 +1106,8 @@ impl Window {
     /// after the archive. Returns whether it succeeded.
     async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path) -> bool {
         let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(&*name, |s| s.0), |s| s.0);
+        let name = name.strip_suffix(".001").filter(|_| is_tar(&archive.path)).unwrap_or(&name);
+        let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(name, |s| s.0), |s| s.0);
         let stem = if stem.is_empty() { "archive" } else { stem };
         // The tools drop the `/` of absolute names.
         let depth =
