@@ -5,7 +5,13 @@ Decided 2026-12-03, from spikes run against real file managers (`tools/e2e/`).
 ## Drag-out: a lazy FUSE mount
 
 Dragged entries are published on a read-only FUSE mount (`$XDG_RUNTIME_DIR/8zip`). Names and sizes exist at once;
-reading contents blocks until the extraction started by the drop has finished (`src/lazyfs.rs`).
+reading a file blocks until the extraction started by the drop has finished that file (`src/lazyfs.rs`).
+
+The tools' output tells which files are complete (`Log` in `src/archive.rs`). These wait for the whole extraction:
+
+- the last file, so that an archive whose damage only shows at its end (`.tar.gz`) can't be served completely;
+- everything, when the archive stores a file more than once: a later version replaces the earlier one;
+- files whose extracted size differs from the listed one, and names the tool prints differently.
 
 | Approach | Nautilus 50 | Thunar 4.20 | Nemo 6.6 | Dolphin 26.04 |
 |---|---|---|---|---|
