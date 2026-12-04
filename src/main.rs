@@ -570,7 +570,13 @@ impl Window {
             let (archive, paths) = (this.archive.borrow().clone()?, this.selected());
             let (payload, dir) = this.shared.publish(&archive, &paths)?;
             let files: Vec<gio::File> = paths.iter().map(|p| gio::File::for_path(dir.join(p))).collect();
+            let utf8 = paths.iter().all(|p| p.to_str().is_some());
             *d.borrow_mut() = Some((payload, paths));
+            // GTK also offers the files through the document portal, which Nautilus prefers, and which leaves these out.
+            if !utf8 {
+                let uris: String = files.iter().map(|f| format!("{}\r\n", f.uri())).collect();
+                return Some(gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uris)));
+            }
             Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()))
         });
         let this = self.clone();
@@ -1031,7 +1037,10 @@ impl Window {
         payload: Option<&Arc<Payload>>,
     ) -> Result<(), Option<String>> {
         let job = Arc::new(payload.cloned().map_or_else(Job::default, Job::serving));
-        let (entries, path) = (archive.below(paths), archive.path.clone());
+        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them.
+        let everything = paths.is_empty() && payload.is_none();
+        let entries = if everything { Vec::new() } else { archive.below(paths) };
+        let path = archive.path.clone();
         let what = match paths {
             [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -1070,6 +1079,13 @@ impl Window {
         };
         self.jobs.remove(&row);
         self.shared.running.set(self.shared.running.get() - 1);
+        if let [first, rest @ ..] = &job.missing()[..] {
+            let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+            self.toast(&format!(
+                "Not extracted: “{}”{more}. The name has a line break.",
+                printable(&first.to_string_lossy())
+            ));
+        }
         result.map_err(|e| (!job.is_cancelled()).then_some(e))
     }
 }

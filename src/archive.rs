@@ -411,6 +411,7 @@ pub struct Job {
     decompressor: Mutex<Option<Child>>,
     started: Mutex<Option<Instant>>,
     result: Mutex<Option<Result<(), String>>>,
+    missing: Mutex<Vec<PathBuf>>,
     /// Whether the archive is read again after this, so that progress stops halfway.
     read_again: AtomicBool,
     /// The archive, when a tool reads it directly: its position is the progress.
@@ -440,6 +441,10 @@ impl Job {
     }
     pub fn result(&self) -> Option<Result<(), String>> {
         self.result.lock().unwrap().clone()
+    }
+    /// What a successful extraction left out, because 7zz can't select a name with a newline.
+    pub fn missing(&self) -> Vec<PathBuf> {
+        self.missing.lock().unwrap().clone()
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
@@ -492,6 +497,8 @@ impl Job {
                     payload.retract();
                 }
                 let _ = remove_tree(dest);
+            } else if !is_tar(archive) {
+                *self.missing.lock().unwrap() = missing(entries, dest);
             }
             result
         });
@@ -583,6 +590,10 @@ impl Job {
         let list_path = list_file.path().unwrap();
         let mut arg = OsString::from(if tar { "" } else { "-i@" });
         arg.push(&list_path);
+        if !tar {
+            // Without a list, 7zz extracts everything; it refuses an empty one.
+            args.extend((!list.is_empty()).then_some(arg.clone()));
+        }
         let mut cmd = if tar {
             let mut c = Command::new("bsdtar");
             c.args(["-xf", "-", "--null", "-C"])
@@ -612,7 +623,6 @@ impl Job {
                     "-scsUTF-8",
                     "-sccUTF-8",
                 ])
-                .arg(arg)
                 .args(args)
                 .arg("--")
                 .arg(archive)
@@ -897,6 +907,30 @@ fn unsupported(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
+/// The `entries` that were not extracted to `dest`. 7zz lists a newline in a name as `_`, so only those can be missing.
+fn missing(entries: &[Entry], dest: &Path) -> Vec<PathBuf> {
+    let absent = |p: &&PathBuf| {
+        let odd = p.as_os_str().as_bytes().contains(&b'_') && !p.components().any(|c| c == Component::ParentDir);
+        odd && fs::symlink_metadata(dest.join(p)).is_err()
+    };
+    let mut missing: Vec<PathBuf> = entries.iter().map(|e| &e.item.path).filter(absent).cloned().collect();
+    // They are extracted when their folder is selected.
+    let mut dirs = if missing.is_empty() { Vec::new() } else { vec![dest.to_owned()] };
+    let mut found = HashSet::new();
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            let name = path.strip_prefix(dest).unwrap().as_os_str().as_bytes();
+            found.insert(name.iter().map(|b| if *b == b'\n' { b'_' } else { *b }).collect::<Vec<u8>>());
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(path);
+            }
+        }
+    }
+    missing.retain(|p| !found.contains(p.as_os_str().as_bytes()));
+    missing
+}
+
 fn estimate(elapsed: Duration, fraction: f64) -> Option<Duration> {
     (elapsed.as_secs() >= 1 && fraction > 0.0).then(|| elapsed.mul_f64((1.0 - fraction) / fraction))
 }
@@ -1069,6 +1103,33 @@ mod tests {
             let dest = tmp.join("out").join(name);
             Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
             assert_eq!(fs::read(dest.join(OsStr::from_bytes(b"caf\xe9"))).unwrap(), b"ok.txt", "{name}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn names_with_newlines() {
+        let tmp = std::env::temp_dir().join(format!("8zip-newline-{}", std::process::id()));
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        for name in ["ok_1", "new\nline", "dir/new\nline"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        for archive in ["t.zip", "t.7z"] {
+            let mut pack = Command::new("7zz");
+            pack.args(["a", "-bso0"]).arg(tmp.join(archive)).arg(".").current_dir(&src);
+            assert!(pack.status().unwrap().success());
+            let a = Archive::open(&tmp.join(archive), "").unwrap();
+            let extract = |entries: &[Entry], dest: &str| {
+                let (job, dest) = (Job::default(), tmp.join(format!("{dest}-{archive}")));
+                job.extract(&a.path, entries, &dest, "").unwrap();
+                (job.missing(), dest)
+            };
+            let (missing, dest) = extract(&[], "all");
+            assert!(missing.is_empty() && dest.join("new\nline").exists() && dest.join("dir/new\nline").exists());
+            let (missing, dest) = extract(&a.below(&["ok_1".into(), "new_line".into(), "dir".into()]), "some");
+            assert_eq!(missing, [Path::new("new_line")], "{archive}");
+            assert!(dest.join("ok_1").exists() && dest.join("dir/new\nline").exists(), "{archive}");
         }
         fs::remove_dir_all(tmp).unwrap();
     }
