@@ -15,7 +15,7 @@ before the drop), the target gets nothing. So the portal's list has the other dr
 links a drop left out. `text/uri-list`, which Thunar and Nemo read, has everything. Links dragged without anything else
 are offered only there, so that Nautilus gets them, but a sandboxed one doesn't.
 
-The tools' output tells which files are complete (`Log` in `src/archive.rs`). These wait for the whole extraction:
+The tools' output tells which files are complete (`Log` in `src/archive/job.rs`). These wait for the whole extraction:
 
 - the last file in a tar archive that isn't empty, so that an archive whose damage only shows at its end can't be
   served completely;
@@ -45,7 +45,7 @@ files before it were served, so those can be corrupt.
 
 ## Backends: the right tool per format, two of them
 
-`7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive.rs`). `7zz` lists a
+`7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive/`). `7zz` lists a
 `.tar.gz` as one inner `.tar`. For gzip, bzip2, xz and zstd, `7zz` decompresses the tar archive and `bsdtar` reads its
 output: `bsdtar` doesn't check the gzip checksum, and can stop reading before the last checksum of the others. Both run
 as subprocesses: cancelling is a kill, and a crash in a decoder cannot take the GUI down. Progress is `7zz`'s
@@ -56,7 +56,7 @@ at a block of zeros or where the archive is cut off between two files. Zeros wit
 end marker is only a warning, as a complete archive from some tools looks the same.
 
 Extraction always goes to a new directory and refuses an existing one, so it never overwrites anything.
-The result is then moved into place with a rename that can't replace anything (`place` in `src/archive.rs`).
+The result is then moved into place with a rename that can't replace anything (`src/place.rs`).
 
 ## Language: Rust, gtk4-rs, libadwaita
 

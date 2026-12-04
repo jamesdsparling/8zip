@@ -1,7 +1,8 @@
 use adw::prelude::*;
 use eightzip::{
-    archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar, place},
+    archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
+    place::place,
 };
 use gtk::{gdk, gio, glib, subclass::prelude::ObjectSubclassIsExt};
 use std::{
