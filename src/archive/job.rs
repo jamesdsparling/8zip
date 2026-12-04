@@ -15,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek},
     path::{Component, Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -52,6 +52,13 @@ impl Log {
         }
         true
     }
+}
+
+type Pipes = (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>);
+
+/// Waits for the tool in `slot`. Only once its output has ended, as `cancel` needs the lock.
+pub(super) fn wait(slot: &Mutex<Option<Child>>) -> Result<ExitStatus, String> {
+    slot.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())
 }
 
 /// A running extraction or listing, shared between its worker thread and the UI.
@@ -126,6 +133,17 @@ impl Job {
                 let _ = child.kill();
             }
         }
+    }
+
+    /// Starts `cmd` and stores it in `slot`, for `cancel`. Returns its pipes.
+    pub(super) fn start(&self, slot: &Mutex<Option<Child>>, cmd: &mut Command) -> Result<Pipes, String> {
+        let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+        let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        *slot.lock().unwrap() = Some(child);
+        if self.is_cancelled() {
+            self.cancel();
+        }
+        Ok(pipes)
     }
 
     /// Like `Archive::open`, with progress for tar archives. For a later part of a split RAR, opens the first one.
@@ -289,12 +307,8 @@ impl Job {
         let memory = rustix::fs::memfd_create("errors", rustix::fs::MemfdFlags::CLOEXEC);
         let mut reported = File::from(memory.map_err(|e| e.to_string())?);
         let stderr = if tar { Stdio::piped() } else { reported.try_clone().map_err(|e| e.to_string())?.into() };
-        let mut child = cmd.stderr(stderr).spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-        let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take(), child.stderr.take());
-        *self.child.lock().unwrap() = Some(child);
-        if self.is_cancelled() {
-            self.cancel();
-        }
+        let (stdin, stdout, stderr) = self.start(&self.child, cmd.stderr(stderr))?;
+        let stdin = stdin.unwrap();
         let mut tar_log = log.take_if(|_| tar);
         let errors = std::thread::spawn(move || {
             let mut text = Vec::new();
@@ -337,7 +351,7 @@ impl Job {
             self.watch(stdout, log.map(|log| (log, &reported)));
         }
         let mut errors = errors.join().unwrap_or_default();
-        let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
+        let status = wait(&self.child)?;
         fed?;
         if errors.ends_with(SKIPPED) {
             return Err(DAMAGED.into());

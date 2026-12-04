@@ -1,5 +1,5 @@
 //! Tar archives, with `bsdtar`.
-use super::{Entry, Job, clean, error_text, is_tar, set_folders, time};
+use super::{Entry, Job, clean, error_text, is_tar, job::wait, set_folders, time};
 use crate::lazyfs::{Item, Kind};
 use std::{
     collections::{HashMap, HashSet},
@@ -270,26 +270,20 @@ impl Job {
             file.into()
         };
         let cmd = cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
-        *self.child.lock().unwrap() = Some(child);
-        if self.is_cancelled() {
-            self.cancel();
-        }
+        let (stdin, stdout, stderr) = self.start(&self.child, cmd)?;
         let read = |mut pipe: Box<dyn Read + Send>| {
             std::thread::spawn(move || {
                 let mut text = Vec::new();
                 pipe.read_to_end(&mut text).map(|_| text)
             })
         };
-        let (stdout, stderr) = (read(Box::new(stdout)), read(Box::new(stderr)));
+        let (stdout, stderr) = (read(Box::new(stdout.unwrap())), read(Box::new(stderr.unwrap())));
         let fed = stdin.map_or(Ok(()), |stdin| match kind {
             Some(kind) => self.feed_decompressed(stdin, path, kind),
             None => self.feed(stdin, path),
         });
-        // End when the tool exits: waiting for that with the lock held would block `cancel`.
         let (stdout, stderr) = (stdout.join().unwrap(), stderr.join().unwrap());
-        let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
+        let status = wait(&self.child)?;
         let (stdout, stderr) = (stdout.map_err(|e| e.to_string())?, stderr.map_err(|e| e.to_string())?);
         let out = Output { status, stdout, stderr };
         fed.map_err(|e| tar_error(path, e, false))?;
@@ -370,13 +364,8 @@ impl Job {
             _ => {}
         }
         let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("7zz: {e}"))?;
-        let (stdin, mut stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
-        let mut stderr = child.stderr.take().unwrap();
-        *self.decompressor.lock().unwrap() = Some(child);
-        if self.is_cancelled() {
-            self.cancel();
-        }
+        let (stdin, stdout, stderr) = self.start(&self.decompressor, cmd)?;
+        let (stdin, mut stdout, mut stderr) = (stdin.unwrap(), stdout.unwrap(), stderr.unwrap());
         // Returns how many zeros the contents end with.
         let copy = std::thread::spawn(move || {
             let (mut tar, mut buf, mut zeros) = (Some(tar), vec![0; 256 * 1024], 0);
@@ -396,10 +385,9 @@ impl Job {
         });
         let fed = self.feed(stdin, archive);
         let copied = copy.join().unwrap();
-        // Ends when 7zz exits: waiting for that with the lock held would block `cancel`.
         let mut errors = Vec::new();
         let _ = stderr.read_to_end(&mut errors);
-        let status = self.decompressor.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
+        let status = wait(&self.decompressor)?;
         fed?;
         let zeros = copied.map_err(|e| e.to_string())?;
         // 1 is a warning; no code means it was killed before it could check everything. Padding after the compressed data

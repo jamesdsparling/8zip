@@ -1,7 +1,10 @@
 //! Archives other than tar, with `7zz`.
 use super::{
-    Archive, CANNOT_OPEN, Entry, Job, MAYBE_WRONG, WRONG_PASSWORD, bsdtar::compression, clean, error_text,
-    has_contents, job::Log, selection, set_folders, time,
+    Archive, CANNOT_OPEN, Entry, Job, MAYBE_WRONG, WRONG_PASSWORD,
+    bsdtar::compression,
+    clean, error_text, has_contents,
+    job::{Log, wait},
+    selection, set_folders, time,
 };
 use crate::lazyfs::{Item, Kind};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
@@ -461,12 +464,8 @@ impl Job {
 
     /// What 7zz prints, up to just over `total` bytes. It has to write its progress to stderr.
     fn read_output(&self, cmd: &mut Command, total: usize, password: &str) -> Option<Vec<u8>> {
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
-        let (stdin, stdout, stderr) = (child.stdin.take()?, child.stdout.take()?, child.stderr.take()?);
-        *self.child.lock().unwrap() = Some(child);
-        if self.is_cancelled() {
-            self.cancel();
-        }
+        let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let (Some(stdin), Some(stdout), Some(stderr)) = self.start(&self.child, cmd).ok()? else { return None };
         let mut output = Vec::new();
         let read = std::thread::scope(|s| {
             s.spawn(|| self.watch(stderr, None));
@@ -474,7 +473,7 @@ impl Job {
             // 7zz ends when it prints more, as the pipe is closed.
             stdout.take(total as u64 + 1).read_to_end(&mut output)
         });
-        let status = self.child.lock().unwrap().as_mut().unwrap().wait().ok()?;
+        let status = wait(&self.child).ok()?;
         (read.is_ok() && status.success()).then_some(output)
     }
 
