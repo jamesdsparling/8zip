@@ -612,7 +612,12 @@ impl Job {
         let written = fs::write(&list_path, list).map_err(|e| e.to_string());
         let result = written.and_then(|()| self.supervise(&mut cmd, archive, password, log));
         let _ = fs::remove_file(list_path);
-        result
+        result?;
+        // 7zz succeeds when no name matches. It lists some names differently: those with a newline or not in UTF-8.
+        if !names.is_empty() && fs::read_dir(dest).map_err(|e| e.to_string())?.next().is_none() {
+            return Err("No files were extracted. Their names may contain unsupported characters.".into());
+        }
+        Ok(())
     }
 
     fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, mut log: Option<Log>) -> Result<(), String> {
@@ -999,6 +1004,30 @@ mod tests {
             let dest = tmp.join("out").join(name);
             Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
             assert_eq!(fs::read_to_string(dest.join(inside)).unwrap(), "text", "{name}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn nothing_extracted() {
+        let tmp = std::env::temp_dir().join(format!("8zip-nothing-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("f"), "text").unwrap();
+        for (name, filter) in [
+            (&b"caf\xe9.xz"[..], "--xz"),
+            (b"caf\xe9.gz", "--gzip"),
+            (b"new\nline.xz", "--xz"),
+            (b"new\nline.gz", "--gzip"),
+        ] {
+            let path = tmp.join(OsStr::from_bytes(name));
+            let mut pack = Command::new("bsdtar");
+            pack.arg("-cf").arg(&path).args(["--format=raw", filter, "f"]).current_dir(&tmp);
+            assert!(pack.status().unwrap().success());
+            let a = Archive::open(&path, "").unwrap();
+            assert_eq!(a.entries.len(), 1, "{path:?}");
+            let dest = tmp.join("out");
+            assert!(Job::default().extract(&a.path, &a.entries, &dest, "").is_err(), "{path:?}");
+            assert!(!dest.exists(), "{path:?}");
         }
         fs::remove_dir_all(tmp).unwrap();
     }
