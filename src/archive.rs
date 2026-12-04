@@ -23,6 +23,8 @@ use std::{
 /// The error when a password is missing or wrong. A damaged encrypted archive can look the same.
 pub const WRONG_PASSWORD: &str = "Wrong password";
 
+const LATER_PART: &str = "This is a later part of a split archive, and its first part was not found";
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     /// Name exactly as stored, used to select it for extraction.
@@ -135,11 +137,16 @@ impl Archive {
 }
 
 fn run(cmd: &mut Command, password: &str) -> Result<Output, String> {
+    let out = output(cmd, password)?;
+    if out.status.success() { Ok(out) } else { Err(error_text(&out.stderr)) }
+}
+
+/// Like `run`, but also returns the output of a tool that failed.
+fn output(cmd: &mut Command, password: &str) -> Result<Output, String> {
     let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     send_password(child.stdin.take().unwrap(), password);
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(out) } else { Err(error_text(&out.stderr)) }
+    child.wait_with_output().map_err(|e| e.to_string())
 }
 
 /// `7zz` reads the password from stdin when it needs one. As an argument, other users could see it.
@@ -164,8 +171,45 @@ fn error_text(stderr: &[u8]) -> String {
     if lines.is_empty() { "The archive tool failed".into() } else { lines.join("\n") }
 }
 
+/// Whether `listing`, the `-slt` listing of an archive, is that of a RAR volume after the first.
+fn is_later_part(listing: &[u8]) -> bool {
+    let mut first = listing.split(|b| *b == b'\n').take_while(|l| !l.is_empty());
+    // Only RAR has `Split Before`. A part can also start with a new file.
+    let mut rar = false;
+    first.any(|l| {
+        rar |= l.starts_with(b"Split Before = ");
+        l == b"Split Before = +" || rar && l.strip_prefix(b"Volume Index = ").is_some_and(|n| !matches!(n, b"" | b"0"))
+    })
+}
+
+/// The existing first volume of the RAR volume at `path`: `a.part1.rar` for `a.part2.rar`, or `a.rar` for `a.r00`.
+fn first_part(path: &Path) -> Option<PathBuf> {
+    let (stem, ext) = (path.file_stem()?.as_bytes(), path.extension()?.as_bytes());
+    if let [letter @ (b'r'..=b'z' | b'R'..=b'Z'), b'0'..=b'9', b'0'..=b'9'] = ext {
+        let first = path.with_extension(if letter.is_ascii_uppercase() { "RAR" } else { "rar" });
+        return first.exists().then_some(first);
+    }
+    let (name, number) = stem.split_at(stem.iter().rposition(|b| !b.is_ascii_digit())? + 1);
+    if !name.to_ascii_lowercase().ends_with(b".part") {
+        return None;
+    }
+    // `part10` can follow `part01` or `part1`.
+    (1..=number.len()).rev().find_map(|width| {
+        let first = [name, format!("{:0width$}.", 1).as_bytes(), ext].concat();
+        Some(path.with_file_name(OsString::from_vec(first))).filter(|p| p.exists())
+    })
+}
+
+/// Fails with `LATER_PART` for a RAR volume after the first.
 fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
-    let out = run(Command::new("7zz").args(["l", "-spd", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
+    let out = output(Command::new("7zz").args(["l", "-spd", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
+    // 7zz also fails for these in RAR5, without a message.
+    if is_later_part(&out.stdout) {
+        return Err(LATER_PART.into());
+    }
+    if !out.status.success() {
+        return Err(error_text(&out.stderr));
+    }
     // Names may not be UTF-8, so each byte becomes a character of its own.
     let decode = |bytes: &[u8]| bytes.iter().map(|b| char::from(*b)).collect::<String>();
     let mut text = decode(&out.stdout);
@@ -509,10 +553,17 @@ impl Job {
         }
     }
 
-    /// Like `Archive::open`, with progress for tar archives.
+    /// Like `Archive::open`, with progress for tar archives. For a later part of a split RAR, opens the first one.
     pub fn open(&self, path: &Path, password: &str) -> Result<Archive, String> {
-        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-        let mut entries = if is_tar(&path) { list_tar(&path, self) } else { list_7z(&path, password) }?;
+        let mut path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let mut listed = if is_tar(&path) { list_tar(&path, self) } else { list_7z(&path, password) };
+        if listed.as_ref().is_err_and(|e| e == LATER_PART)
+            && let Some(first) = first_part(&path)
+        {
+            listed = list_7z(&first, password);
+            path = first;
+        }
+        let mut entries = listed?;
         entries.retain(|e| !e.item.path.as_os_str().is_empty());
         Ok(Archive { path, entries, password: RefCell::new(password.into()) })
     }
@@ -2140,6 +2191,39 @@ mod tests {
             remove_extra(&[&name.into()], &HashSet::new(), &dest).unwrap();
         }
         assert_eq!(fs::read_to_string(victim.join("f")).unwrap(), "mine");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Made by hand: the file `a` in two volumes.
+    #[test]
+    fn later_part_of_rar() {
+        let tmp = std::env::temp_dir().join(format!("8zip-parts-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let tmp = fs::canonicalize(tmp).unwrap();
+        let one =
+            b"Rar!\x1a\x07\x01\x00\x53\x2a\x34\x45\x03\x01\x00\x01\xaa\xa6\xa6\xb8\x10\x02\x12\x03\x04\x05\xa4\x83\x02\
+            \x1b\xf1\x0b\xe5\x00\x01\x01ahel\x8f\x82\x3d\x42\x03\x05\x00\x01";
+        let two =
+            b"Rar!\x1a\x07\x01\x00\xed\x55\x34\xd7\x04\x01\x00\x03\x01\xdc\x95\xf1\x5b\x10\x02\x0a\x02\x04\x05\xa4\
+            \x83\x02\x86\xa6\x10\x36\x00\x01\x01alo\x19\xb2\x3a\x35\x03\x05\x00\x00";
+        fs::write(tmp.join("x.part2.rar"), two).unwrap();
+        assert_eq!(Archive::open(&tmp.join("x.part2.rar"), "").err().as_deref(), Some(LATER_PART));
+        fs::write(tmp.join("x.part1.rar"), one).unwrap();
+        let a = Archive::open(&tmp.join("x.part2.rar"), "").unwrap();
+        assert_eq!(a.path, tmp.join("x.part1.rar"));
+        Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").unwrap();
+        assert_eq!(fs::read_to_string(tmp.join("out/a")).unwrap(), "hello");
+
+        for (part, first) in
+            [("y.part10.rar", "y.part1.rar"), ("z.part10.rar", "z.part01.rar"), ("o.r00", "o.rar"), ("O.S01", "O.RAR")]
+        {
+            assert_eq!(first_part(&tmp.join(part)), None);
+            fs::write(tmp.join(first), "").unwrap();
+            assert_eq!(first_part(&tmp.join(part)), Some(tmp.join(first)));
+        }
+        // Not named like a part.
+        fs::write(tmp.join("photos1.rar"), "").unwrap();
+        assert_eq!(first_part(&tmp.join("photos2.rar")), None);
         fs::remove_dir_all(tmp).unwrap();
     }
 
