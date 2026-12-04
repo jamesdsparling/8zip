@@ -734,6 +734,8 @@ pub struct Job {
     input: Mutex<Option<File>>,
     /// Gets the files as they are extracted.
     payload: Option<Arc<Payload>>,
+    /// All entries, to find symlinks that 7zz left out when everything is extracted without a list.
+    pub listed: Arc<Vec<Entry>>,
 }
 
 impl Job {
@@ -1109,9 +1111,7 @@ impl Job {
 
     /// 7zz leaves out symlinks to `/` without an error: creates them.
     fn create_root_links(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
-        // Everything was extracted, without a list. An error is no reason to remove the files again.
-        let listed = if entries.is_empty() { Archive::open(archive, password).ok() } else { None };
-        let entries = listed.as_ref().map_or(entries, |a| &a.entries);
+        let entries = if entries.is_empty() { &self.listed } else { entries };
         let lost = |e: &&Entry| {
             e.item.kind == Kind::Symlink
                 && e.item.size == Some(1)
@@ -1703,7 +1703,8 @@ mod tests {
             let a = Archive::open(&tmp.join(name), "").unwrap();
             for (entries, out) in [(&a.entries[..], "listed"), (&[], "all")] {
                 let dest = tmp.join(format!("{name}-{out}"));
-                assert_eq!(Job::default().extract(&a.path, entries, &dest, "secret"), Ok(()), "{name} {out}");
+                let job = Job { listed: Arc::new(a.entries.clone()), ..Job::default() };
+                assert_eq!(job.extract(&a.path, entries, &dest, "secret"), Ok(()), "{name} {out}");
                 for (link, target) in links {
                     assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name} {out} {link}");
                 }

@@ -1198,13 +1198,8 @@ impl Window {
         dest: impl Fn() -> PathBuf,
         payload: Option<&Arc<Payload>>,
     ) -> Option<(PathBuf, bool)> {
-        let mut entries = archive.below(paths);
+        let entries = archive.below(paths);
         let encrypted = entries.iter().any(|e| e.encrypted);
-        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
-        // tar archives the list leaves out device nodes.
-        if paths.is_empty() && payload.is_none() && !is_tar(&archive.path) {
-            entries.clear();
-        }
         let entries = Arc::new(entries);
         let mut password = archive.password.borrow().clone();
         let mut wrong = false;
@@ -1243,7 +1238,9 @@ impl Window {
         password: &str,
         payload: Option<&Arc<Payload>>,
     ) -> Result<bool, Option<String>> {
-        let job = Arc::new(payload.cloned().map_or_else(Job::keeping, Job::serving));
+        let mut job = payload.cloned().map_or_else(Job::keeping, Job::serving);
+        job.listed = entries.clone();
+        let job = Arc::new(job);
         let path = archive.path.clone();
         let what = match paths {
             [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -1271,7 +1268,13 @@ impl Window {
 
         self.shared.running.set(self.shared.running.get() + 1);
         let (worker, to, password) = (job.clone(), dest.to_owned(), password.to_owned());
-        std::thread::spawn(move || worker.extract(&path, &entries, &to, &password));
+        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
+        // tar archives the list leaves out device nodes.
+        let everything = paths.is_empty() && payload.is_none() && !is_tar(&archive.path);
+        std::thread::spawn(move || {
+            let selected = if everything { &[][..] } else { &entries[..] };
+            worker.extract(&path, selected, &to, &password)
+        });
         let result = loop {
             if let Some(result) = job.result() {
                 break result;
