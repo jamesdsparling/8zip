@@ -48,13 +48,14 @@ pub struct Archive {
     pub password: RefCell<String>,
 }
 
+/// Whether bsdtar reads the archive. It can't join the parts of a split one (`.tar.001`), but 7zz can.
 pub fn is_tar(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let is = |e: &str| name.ends_with(e);
     [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
         || name
             .rsplit_once('.')
-            .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar"].into_iter().any(is))
+            .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar", ".001"].into_iter().any(is))
 }
 
 /// The type of a compressed tar archive that 7zz has to decompress, as bsdtar doesn't check the gzip checksum, and can
@@ -242,15 +243,17 @@ fn is_first_part(first: &[u8], later: &[u8]) -> bool {
     !is_later_part(first.as_bytes()) && first.split("\n\n").any(|block| Some(file(block)) == wanted)
 }
 
-/// The error when a part of the split RAR at `path` is missing. 7zz names it only in the archive's properties, which `-ba`
-/// leaves out.
+/// The error when a part of the split archive at `path` is missing. 7zz tells only in the archive's properties, which `-ba`
+/// leaves out, and names the part only for RAR.
 fn missing_part(path: &Path, password: &str) -> Option<String> {
     let mut cmd = Command::new("7zz");
     let out = output(cmd.args(["l", "-spd", "-slt", "-sccUTF-8", "--"]).arg(path), password).ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // The entries follow.
-    let mut properties = text.lines().take_while(|l| *l != "----------");
-    let name = properties.find_map(|l| l.strip_prefix("ERROR = Missing volume : "))?;
+    let properties: Vec<&str> = text.lines().take_while(|l| *l != "----------").collect();
+    let name = properties.iter().find_map(|l| l.strip_prefix("ERROR = Missing volume : "));
+    let cut_off = properties.contains(&"Type = Split") && properties.contains(&"Unexpected end of archive");
+    let name = name.or(cut_off.then_some("A part"))?;
     Some(format!("{name} is missing. All parts of a split archive must be in the same folder"))
 }
 
@@ -2287,6 +2290,41 @@ mod tests {
             remove_extra(&[&name.into()], &HashSet::new(), &dest).unwrap();
         }
         assert_eq!(fs::read_to_string(victim.join("f")).unwrap(), "mine");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn split_tar() {
+        let tmp = std::env::temp_dir().join(format!("8zip-split-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        for name in ["one", "two", "three"] {
+            fs::write(tmp.join(name), name.repeat(1000)).unwrap();
+        }
+        let mut pack = Command::new("bsdtar");
+        pack.args(["--format", "ustar", "-cf", "t.tar", "one", "two", "three"]).current_dir(&tmp);
+        assert!(pack.status().unwrap().success());
+        let tar = fs::read(tmp.join("t.tar")).unwrap();
+        // Within `two`, and between `one` and `two`.
+        for size in [5000, 3584] {
+            let dir = tmp.join(size.to_string());
+            fs::create_dir(&dir).unwrap();
+            for (i, part) in tar.chunks(size).enumerate() {
+                fs::write(dir.join(format!("t.tar.{:03}", i + 1)), part).unwrap();
+            }
+            let a = Archive::open(&dir.join("t.tar.001"), "").unwrap();
+            assert_eq!(a.entries.len(), 3, "{size}");
+            for (entries, out) in [(&a.entries[..], "listed"), (&[], "all")] {
+                Job::default().extract(&a.path, entries, &dir.join(out), "").unwrap();
+                for name in ["one", "two", "three"] {
+                    assert_eq!(fs::read_to_string(dir.join(out).join(name)).unwrap(), name.repeat(1000), "{size}");
+                }
+            }
+            fs::remove_file(dir.join("t.tar.002")).unwrap();
+            let error = Archive::open(&a.path, "").err().unwrap();
+            assert!(error.starts_with("A part is missing. "), "{size}: {error}");
+            assert!(Job::default().extract(&a.path, &[], &dir.join("cut"), "").is_err(), "{size}");
+            assert!(!dir.join("cut").exists(), "{size}");
+        }
         fs::remove_dir_all(tmp).unwrap();
     }
 
