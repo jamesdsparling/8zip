@@ -48,14 +48,27 @@ pub struct Archive {
     pub password: RefCell<String>,
 }
 
-/// Whether bsdtar reads the archive. It can't join the parts of a split one (`.tar.001`), but 7zz can.
 pub fn is_tar(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let is = |e: &str| name.ends_with(e);
     [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
         || name
             .rsplit_once('.')
-            .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar", ".001"].into_iter().any(is))
+            .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar"].into_iter().any(is))
+}
+
+/// The files that hold the tar archive at `path`: for the first part of a split one (`.tar.001`), all parts up to a missing
+/// one.
+fn parts(path: &Path) -> Vec<PathBuf> {
+    let mut parts = vec![path.to_owned()];
+    if path.extension().is_some_and(|e| e == "001") {
+        parts.extend((2..).map(|n| path.with_extension(format!("{n:03}"))).take_while(|p| p.exists()));
+    }
+    parts
+}
+
+fn total_size(parts: &[PathBuf]) -> Result<u64, String> {
+    parts.iter().map(|p| fs::metadata(p).map(|m| m.len())).sum::<io::Result<u64>>().map_err(|e| e.to_string())
 }
 
 /// The type of a compressed tar archive that 7zz has to decompress, as bsdtar doesn't check the gzip checksum, and can
@@ -633,7 +646,7 @@ impl Job {
     fn read_tar(&self, cmd: &mut Command, path: &Path) -> Result<Output, String> {
         // For the others, bsdtar itself is as fast or faster.
         let kind = compression(path).filter(|k| *k == "bzip2" || *k == "xz" && xz_threads(path) > 1);
-        let input = if kind.is_some() {
+        let input = if kind.is_some() || parts(path).len() > 1 {
             Stdio::piped()
         } else {
             let file = File::open(path).map_err(|e| e.to_string())?;
@@ -657,7 +670,10 @@ impl Job {
             })
         };
         let (stdout, stderr) = (read(Box::new(stdout)), read(Box::new(stderr)));
-        let fed = stdin.zip(kind).map_or(Ok(()), |(stdin, kind)| self.feed_decompressed(stdin, path, kind));
+        let fed = stdin.map_or(Ok(()), |stdin| match kind {
+            Some(kind) => self.feed_decompressed(stdin, path, kind),
+            None => self.feed(stdin, path),
+        });
         // End when the tool exits: waiting for that with the lock held would block `cancel`.
         let (stdout, stderr) = (stdout.join().unwrap(), stderr.join().unwrap());
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
@@ -969,7 +985,7 @@ impl Job {
         cmd.args(["-t", "--warning=missing-zero-blocks", "-f", "-"]).env("LC_ALL", "C").env_remove("TAR_OPTIONS");
         // Fails for what only bsdtar can read, such as other compressions.
         let Ok(out) = self.read_tar(&mut cmd, archive) else { return Ok(()) };
-        let size = fs::metadata(archive).map_err(|e| e.to_string())?.len();
+        let size = total_size(&parts(archive))?;
         for line in String::from_utf8_lossy(&out.stderr).lines() {
             if let Some(block) = line.strip_prefix("tar: A lone zero block at ") {
                 // Counted from 1, so this is where the block ends.
@@ -1037,25 +1053,29 @@ impl Job {
 
     /// Streams the archive to the tool: progress is the share of the archive consumed.
     fn feed(&self, mut stdin: impl Write, archive: &Path) -> Result<(), String> {
-        let mut file = File::open(archive).map_err(|e| e.to_string())?;
-        let total = file.metadata().map_or(1, |m| m.len().max(1));
+        let parts = parts(archive);
+        let total = total_size(&parts)?.max(1);
         let start = self.permille.load(Relaxed) as u64;
         let share = if self.read_again.load(Relaxed) { 500 } else { 1000 } - start;
         let (mut buf, mut done) = (vec![0; 256 * 1024], 0);
-        loop {
-            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Ok(());
+        for part in parts {
+            let mut file = File::open(part).map_err(|e| e.to_string())?;
+            loop {
+                let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                match stdin.write_all(&buf[..n]) {
+                    Ok(()) => {}
+                    // The tool stops reading at the end-of-archive marker, or failed and its exit status says why.
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+                    Err(e) => return Err(e.to_string()),
+                }
+                done += n as u64;
+                self.permille.store((start + done * share / total) as u32, Relaxed);
             }
-            match stdin.write_all(&buf[..n]) {
-                Ok(()) => {}
-                // The tool stops reading at the end-of-archive marker, or failed and its exit status says why.
-                Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
-                Err(e) => return Err(e.to_string()),
-            }
-            done += n as u64;
-            self.permille.store((start + done * share / total) as u32, Relaxed);
         }
+        Ok(())
     }
 
     /// Reads 7zz's `-bsp1` output, where ` 42%` is redrawn with backspaces, and the names `-bb1` adds: `- name`, before
@@ -2297,34 +2317,54 @@ mod tests {
     fn split_tar() {
         let tmp = std::env::temp_dir().join(format!("8zip-split-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
-        for name in ["one", "two", "three"] {
+        let names = ["one", "two", "sparse"];
+        for name in &names[..2] {
             fs::write(tmp.join(name), name.repeat(1000)).unwrap();
         }
-        let mut pack = Command::new("bsdtar");
-        pack.args(["--format", "ustar", "-cf", "t.tar", "one", "two", "three"]).current_dir(&tmp);
+        let mut sparse = File::create(tmp.join("sparse")).unwrap();
+        sparse.set_len(5 << 20).unwrap();
+        sparse.seek(io::SeekFrom::Start(3 << 20)).unwrap();
+        sparse.write_all(b"data").unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", tmp.join("link")).unwrap();
+        let mut pack = Command::new("tar");
+        pack.args(["--format=posix", "-Scf", "t.tar", "one", "two", "link", "sparse"]).current_dir(&tmp);
         assert!(pack.status().unwrap().success());
         let tar = fs::read(tmp.join("t.tar")).unwrap();
-        // Within `two`, and between `one` and `two`.
-        for size in [5000, 3584] {
+        let same = |dir: &Path, name: &str| fs::read(dir.join(name)).unwrap() == fs::read(tmp.join(name)).unwrap();
+        // With the extended header of each file, `one` takes 4608 bytes: parts end within `two`, and before it.
+        for (size, between) in [(6656, false), (4608, true)] {
             let dir = tmp.join(size.to_string());
             fs::create_dir(&dir).unwrap();
             for (i, part) in tar.chunks(size).enumerate() {
                 fs::write(dir.join(format!("t.tar.{:03}", i + 1)), part).unwrap();
             }
             let a = Archive::open(&dir.join("t.tar.001"), "").unwrap();
-            assert_eq!(a.entries.len(), 3, "{size}");
+            assert_eq!(a.entries.len(), 4, "{size}");
             for (entries, out) in [(&a.entries[..], "listed"), (&[], "all")] {
-                Job::default().extract(&a.path, entries, &dir.join(out), "").unwrap();
-                for name in ["one", "two", "three"] {
-                    assert_eq!(fs::read_to_string(dir.join(out).join(name)).unwrap(), name.repeat(1000), "{size}");
-                }
+                let (job, out) = (Job::default(), dir.join(out));
+                job.extract(&a.path, entries, &out, "").unwrap();
+                assert!(!job.cut_off() && names.iter().all(|name| same(&out, name)), "{size}");
+                assert_eq!(fs::read_link(out.join("link")).unwrap(), Path::new("/etc/hostname"), "{size}");
             }
             fs::remove_file(dir.join("t.tar.002")).unwrap();
-            let error = Archive::open(&a.path, "").err().unwrap();
-            assert!(error.starts_with("A part is missing. "), "{size}: {error}");
-            assert!(Job::default().extract(&a.path, &[], &dir.join("cut"), "").is_err(), "{size}");
-            assert!(!dir.join("cut").exists(), "{size}");
+            let (job, out) = (Job::keeping(), dir.join("cut"));
+            let result = job.extract(&a.path, &[], &out, "");
+            assert_eq!((result.is_ok(), job.cut_off(), job.partial()), (between, between, !between), "{size}");
+            assert!(same(&out, "one"), "{size}");
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn missing_part_of_split_zip() {
+        let tmp = std::env::temp_dir().join(format!("8zip-split-zip-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("f"), vec![b'a'; 5000]).unwrap();
+        let zip = Command::new("7zz").args(["a", "-mx0", "-v3000b", "a.zip", "f"]).current_dir(&tmp).output().unwrap();
+        assert!(zip.status.success());
+        fs::remove_file(tmp.join("a.zip.002")).unwrap();
+        let error = Archive::open(&tmp.join("a.zip.001"), "").err().unwrap();
+        assert!(error.starts_with("A part is missing. "), "{error}");
         fs::remove_dir_all(tmp).unwrap();
     }
 
