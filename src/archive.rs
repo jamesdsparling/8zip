@@ -1,12 +1,12 @@
 //! Listing and extraction through external tools: `bsdtar` for tar archives, `7zz` for everything else.
-use crate::lazyfs::{Item, Kind, remove_tree};
+use crate::lazyfs::{Item, Kind, Payload, remove_tree};
 use gtk::prelude::FileExt;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, BufRead, BufReader, ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::PermissionsExt,
@@ -30,6 +30,8 @@ pub struct Entry {
     pub encrypted: bool,
     /// All hard links in a tar archive, from `name` to the `name` each links to. Shared by its entries.
     pub links: Arc<HashMap<OsString, OsString>>,
+    /// Whether the archive has several versions of some files: an extracted one may still be replaced.
+    pub repeated: bool,
     pub item: Item,
 }
 
@@ -183,6 +185,7 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
                 },
                 encrypted: get("Encrypted") == Some("+"),
                 links: Arc::default(),
+                repeated: false,
                 name,
             })
         })
@@ -234,6 +237,7 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
                 },
                 encrypted: false,
                 links: Arc::default(),
+                repeated: false,
                 name,
             })
         })
@@ -246,7 +250,8 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     let listed = listed.filter(|l| !l.split(|b| *b == b' ').any(|w| w == b"type=dir")).count();
     let stored = || out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a ") && !l.starts_with(b"a d"));
     let (mut seen, mut unsure) = (HashSet::new(), HashSet::new());
-    if stored().count() != listed {
+    let repeated = stored().count() != listed;
+    if repeated {
         unsure.extend(stored().filter_map(|l| stored_file(l, find)).filter(|i| !seen.insert(*i)));
     }
     let (mut links, mut all_found) = (HashMap::new(), true);
@@ -265,7 +270,7 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
         }
     }
     let links = Arc::new(links);
-    entries.iter_mut().for_each(|e| e.links = links.clone());
+    entries.iter_mut().for_each(|e| (e.links, e.repeated) = (links.clone(), repeated));
     if !all_found {
         // Any of these may be a hard link with contents.
         entries.iter_mut().filter(|e| e.item.size == Some(0)).for_each(|e| e.item.size = None);
@@ -317,6 +322,29 @@ fn unescape(s: &[u8]) -> OsString {
     OsString::from_vec(out)
 }
 
+/// Follows the names a tool prints, to let a drop target read files before the extraction ends.
+struct Log {
+    payload: Arc<Payload>,
+    entries: HashMap<PathBuf, Item>,
+    /// Files and links not complete yet.
+    left: usize,
+}
+
+impl Log {
+    /// bsdtar prints a name before extracting and ends the line after. Returns whether `name` is in the archive.
+    fn extracted(&mut self, name: &[u8]) -> bool {
+        let Some(item) = self.entries.get(&clean(&unescape(name))) else { return false };
+        if item.kind != Kind::Dir {
+            self.left = self.left.saturating_sub(1);
+            // Damage may only show at the end of the archive. Without the last file, the target can't miss it.
+            if self.left > 0 {
+                self.payload.complete(item);
+            }
+        }
+        true
+    }
+}
+
 /// A running extraction, shared between its worker thread and the UI.
 #[derive(Default)]
 pub struct Job {
@@ -329,9 +357,15 @@ pub struct Job {
     result: Mutex<Option<Result<(), String>>>,
     /// Whether the archive is read again after this, so that progress stops halfway.
     read_again: AtomicBool,
+    /// Gets the files as they are extracted.
+    payload: Option<Arc<Payload>>,
 }
 
 impl Job {
+    /// Extracts to `payload.data`, where each file can be read once it is complete.
+    pub fn serving(payload: Arc<Payload>) -> Self {
+        Self { payload: Some(payload), ..Self::default() }
+    }
     pub fn fraction(&self) -> f64 {
         self.permille.load(Relaxed) as f64 / 1000.0
     }
@@ -363,6 +397,9 @@ impl Job {
             let result = self.run(archive, entries, dest, password);
             let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
             if result.is_err() {
+                if let Some(payload) = &self.payload {
+                    payload.retract();
+                }
                 let _ = remove_tree(dest);
             }
             result
@@ -383,8 +420,9 @@ impl Job {
             }
         }
         let all: Vec<&OsString> = entries.iter().map(|e| &e.name).collect();
+        let log = self.log(entries);
         if targets.is_subset(&names) {
-            return self.run_tool(archive, &all, dest, password, None);
+            return self.run_tool(archive, &all, dest, password, None, log);
         }
         // Not all are selected: extract them to a directory of their own first, and link to them there.
         let taken = |dir: &String| entries.iter().any(|e| e.item.path.starts_with(dir));
@@ -392,11 +430,19 @@ impl Job {
         let path = dest.join(&dir);
         fs::create_dir(&path).map_err(|e| e.to_string())?;
         self.read_again.store(true, Relaxed);
-        let extracted = self.run_tool(archive, &Vec::from_iter(targets), &path, password, None);
+        let extracted = self.run_tool(archive, &Vec::from_iter(targets), &path, password, None, None);
         self.read_again.store(false, Relaxed);
         extracted?;
-        self.run_tool(archive, &all, dest, password, Some(&dir))?;
+        self.run_tool(archive, &all, dest, password, Some(&dir), log)?;
         remove_tree(&path).map_err(|e| e.to_string())
+    }
+
+    fn log(&self, entries: &[Entry]) -> Option<Log> {
+        let payload = self.payload.clone()?;
+        let left = entries.iter().filter(|e| e.item.kind != Kind::Dir).count();
+        let paths: HashMap<PathBuf, Item> = entries.iter().map(|e| (e.item.path.clone(), e.item.clone())).collect();
+        let repeated = paths.len() < entries.len() || entries.iter().any(|e| e.repeated);
+        (!repeated).then_some(Log { payload, entries: paths, left })
     }
 
     /// Extracts `names` to `dest`. Hard links get their files from the directory `links` in `dest`, if given.
@@ -407,6 +453,7 @@ impl Job {
         dest: &Path,
         password: &str,
         links: Option<&str>,
+        log: Option<Log>,
     ) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list = Vec::new();
@@ -440,6 +487,9 @@ impl Job {
                 .arg(arg)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null());
+            if log.is_some() {
+                c.arg("-v");
+            }
             if let Some(links) = links {
                 // `RS`: only change what hard links link to.
                 c.arg("-s").arg(format!(",^,{links}/,RS"));
@@ -449,7 +499,15 @@ impl Job {
             let mut c = Command::new("7zz");
             // Not `-o`: 7zz replaces `*` in it with the archive's name.
             c.current_dir(dest)
-                .args(["x", "-y", "-spd", "-bsp1", "-bso0", "-scsUTF-8", "-sccUTF-8"])
+                .args([
+                    "x",
+                    "-y",
+                    "-spd",
+                    "-bsp1",
+                    if log.is_some() { "-bb1" } else { "-bso0" },
+                    "-scsUTF-8",
+                    "-sccUTF-8",
+                ])
                 .arg(arg)
                 .arg("--")
                 .arg(archive)
@@ -458,25 +516,43 @@ impl Job {
             c
         };
         let written = fs::write(&list_path, list).map_err(|e| e.to_string());
-        let result = written.and_then(|()| self.supervise(&mut cmd, archive, password));
+        let result = written.and_then(|()| self.supervise(&mut cmd, archive, password, log));
         let _ = fs::remove_file(list_path);
         result
     }
 
-    fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str) -> Result<(), String> {
-        let mut child = cmd.stderr(Stdio::piped()).spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-        let (stdin, stdout, mut stderr) =
-            (child.stdin.take().unwrap(), child.stdout.take(), child.stderr.take().unwrap());
+    fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, mut log: Option<Log>) -> Result<(), String> {
+        let tar = is_tar(archive);
+        // A file, as its size tells at any time whether 7zz has reported an error.
+        let memory = rustix::fs::memfd_create("errors", rustix::fs::MemfdFlags::CLOEXEC);
+        let mut reported = File::from(memory.map_err(|e| e.to_string())?);
+        let stderr = if tar { Stdio::piped() } else { reported.try_clone().map_err(|e| e.to_string())?.into() };
+        let mut child = cmd.stderr(stderr).spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+        let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take(), child.stderr.take());
         *self.child.lock().unwrap() = Some(child);
         if self.is_cancelled() {
             self.cancel();
         }
+        let mut tar_log = log.take_if(|_| tar);
         let errors = std::thread::spawn(move || {
             let mut text = Vec::new();
-            let _ = stderr.read_to_end(&mut text);
+            for line in stderr.into_iter().flat_map(|e| BufReader::new(e).split(b'\n')).map_while(Result::ok) {
+                let name = tar_log.as_mut().and_then(|log| Some((log, line.strip_prefix(b"x ")?)));
+                let error = match name {
+                    Some((log, name)) => {
+                        if log.extracted(name) {
+                            continue;
+                        }
+                        name // `name: error`
+                    }
+                    None => &line,
+                };
+                text.extend_from_slice(error);
+                text.push(b'\n');
+            }
             text
         });
-        let fed = if !is_tar(archive) {
+        let fed = if !tar {
             send_password(stdin, password);
             Ok(())
         } else {
@@ -486,12 +562,16 @@ impl Job {
             }
         };
         if let Some(stdout) = stdout {
-            self.watch(stdout);
+            self.watch(stdout, log, &reported);
         }
-        let errors = errors.join().unwrap_or_default();
+        let mut errors = errors.join().unwrap_or_default();
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         fed?;
-        if status.success() { Ok(()) } else { Err(error_text(&errors)) }
+        if status.success() {
+            return Ok(());
+        }
+        let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
+        Err(error_text(&errors))
     }
 
     /// Like `feed`, but 7zz decompresses: bsdtar does it on one thread.
@@ -540,18 +620,33 @@ impl Job {
         }
     }
 
-    /// Reads 7zz's `-bsp1` output, where ` 42%` is redrawn with backspaces.
-    fn watch(&self, mut stdout: impl Read) {
-        let (mut buf, mut number) = ([0; 4096], 0);
+    /// Reads 7zz's `-bsp1` output, where ` 42%` is redrawn with backspaces, and the names `-bb1` adds: `- name`, before
+    /// a file is extracted. 7zz writes to `errors` when that fails, before the next name.
+    fn watch(&self, mut stdout: impl Read, log: Option<Log>, errors: &File) {
+        let (mut buf, mut text, mut current) = ([0; 4096], Vec::new(), None);
         while let Ok(n @ 1..) = stdout.read(&mut buf) {
             for b in &buf[..n] {
                 match b {
-                    b'0'..=b'9' => number = (number * 10 + (b - b'0') as u32) % 1000,
-                    b'%' if number <= 100 => {
-                        self.permille.fetch_max(number * 10, Relaxed);
-                        number = 0;
+                    b'\x08' => text.clear(),
+                    b'\n' => {
+                        if let (Some(log), Some(name)) = (&log, text.strip_prefix(b"- ")) {
+                            if let Some(done) = current.take()
+                                && errors.metadata().is_ok_and(|m| m.len() == 0)
+                            {
+                                log.payload.complete(done);
+                            }
+                            current = log.entries.get(&clean(&OsString::from_vec(name.to_vec())));
+                        }
+                        text.clear();
                     }
-                    _ => number = 0,
+                    b'%' => {
+                        let number = std::str::from_utf8(&text).ok().and_then(|t| t.trim().parse::<u32>().ok());
+                        if let Some(number @ ..=100) = number {
+                            self.permille.fetch_max(number * 10, Relaxed);
+                        }
+                        text.push(b'%');
+                    }
+                    b => text.push(*b),
                 }
             }
         }
@@ -907,6 +1002,52 @@ mod tests {
         File::options().write(true).open(&a.path).unwrap().set_len(1 << 19).unwrap();
         assert!(Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").is_err());
         assert!(!tmp.join("out").exists());
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn files_are_readable_before_the_extraction_ends() {
+        let tmp = std::env::temp_dir().join(format!("8zip-early-{}", std::process::id()));
+        let src = tmp.join("src/top");
+        fs::create_dir_all(&src).unwrap();
+        let names = ["a 50%.txt", "b é.txt", "c.txt", "d.txt"];
+        names.iter().for_each(|n| fs::write(src.join(n), format!("contents of {n}").repeat(99)).unwrap());
+        let sh = |cmd: &str| {
+            let status = Command::new("sh").arg("-c").arg(cmd).current_dir(tmp.join("src")).status().unwrap();
+            assert!(status.success());
+        };
+        // Stored, so that damage changes one file only.
+        sh("7zz a -bso0 -bsp0 -mx0 ../t.7z top && 7zz a -bso0 -bsp0 -mx0 ../t.zip top");
+        sh("7zz a -bso0 -bsp0 -mx0 -psecret ../t-encrypted.zip top && bsdtar -cf ../t.tar top/[ab]* top/[cd]*");
+        sh("bsdtar -cf ../t-repeated.tar top top/a*");
+        let extract = |archive: &Archive, password: &str| {
+            let payload = Payload::new(tmp.join("data"));
+            payload.set(crate::lazyfs::Phase::Extracting);
+            fs::create_dir(&payload.data).unwrap();
+            // Not `extract`: on failure it takes back what was readable.
+            let result = Job::serving(payload.clone()).run(&archive.path, &archive.entries, &payload.data, password);
+            let readable = names.map(|n| payload.readable(&Path::new("top").join(n)));
+            remove_tree(&payload.data).unwrap();
+            (result.is_ok(), readable)
+        };
+        for name in ["t.7z", "t.zip", "t.tar"] {
+            let archive = Archive::open(&tmp.join(name), "").unwrap();
+            // The payload is not ready yet: the last file waits for that.
+            assert_eq!(extract(&archive, ""), (true, [true, true, true, false]), "{name}");
+        }
+        let repeated = Archive::open(&tmp.join("t-repeated.tar"), "").unwrap();
+        assert_eq!(extract(&repeated, ""), (true, [false; 4]), "a later version may replace any of them");
+        let encrypted = Archive::open(&tmp.join("t-encrypted.zip"), "").unwrap();
+        assert_eq!(extract(&encrypted, "wrong"), (false, [false; 4]));
+        for name in ["t.7z", "t.zip"] {
+            let mut damaged = fs::read(tmp.join(name)).unwrap();
+            let at = damaged.windows(17).position(|w| w == b"contents of c.txt").unwrap();
+            damaged[at] ^= 1;
+            fs::write(tmp.join(name), damaged).unwrap();
+            let archive = Archive::open(&tmp.join(name), "").unwrap();
+            let (ok, readable) = extract(&archive, "");
+            assert!(!ok && !readable[2] && !readable[3], "{name}");
+        }
         remove_tree(&tmp).unwrap();
     }
 

@@ -1,8 +1,8 @@
 //! Read-only FUSE filesystem for drag-out: dragged entries exist immediately (names, sizes), while
-//! reading their contents blocks until the extraction started by the drop has finished.
+//! reading a file blocks until the extraction started by the drop has finished it.
 use fuser::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -70,6 +70,8 @@ struct State {
     users: u32,
     used: Instant,
     waker: Option<Waker>,
+    /// What can be read while the rest is still being extracted.
+    complete: HashSet<PathBuf>,
     /// Files whose size the archive does not record, with the size they had when evicted.
     sizes: BTreeMap<PathBuf, Option<u64>>,
 }
@@ -81,18 +83,53 @@ pub struct Payload {
     pub data: PathBuf,
 }
 
+impl State {
+    fn readable(&self, path: &Path) -> bool {
+        self.phase == Phase::Ready || self.phase == Phase::Extracting && self.complete.contains(path)
+    }
+}
+
 impl Payload {
     pub fn new(data: PathBuf) -> Arc<Self> {
-        let state = State { phase: Phase::Hover, users: 0, used: Instant::now(), waker: None, sizes: BTreeMap::new() };
+        let state = State {
+            phase: Phase::Hover,
+            users: 0,
+            used: Instant::now(),
+            waker: None,
+            complete: HashSet::new(),
+            sizes: BTreeMap::new(),
+        };
         Arc::new(Self { state: Mutex::new(state), changed: Condvar::new(), data })
     }
     pub fn set(&self, phase: Phase) {
         let mut state = self.state.lock().unwrap();
         (state.phase, state.used) = (phase, Instant::now());
+        state.complete.clear();
         self.changed.notify_all();
+    }
+    /// Lets the target read `item` before the extraction ends, if it was extracted as listed.
+    pub fn complete(&self, item: &Item) {
+        let as_listed = fs::symlink_metadata(self.data.join(&item.path)).is_ok_and(|m| match item.kind {
+            Kind::File => m.is_file() && item.size.is_none_or(|s| s == m.len()),
+            Kind::Dir => false,
+            Kind::Symlink => m.is_symlink(),
+        });
+        if as_listed {
+            self.state.lock().unwrap().complete.insert(item.path.clone());
+            self.changed.notify_all();
+        }
+    }
+    /// Undoes `complete` for everything: the extraction failed, and may be tried again with another password.
+    pub fn retract(&self) {
+        self.state.lock().unwrap().complete.clear();
     }
     pub fn phase(&self) -> Phase {
         self.state.lock().unwrap().phase
+    }
+
+    /// Whether `path` has been extracted completely.
+    pub fn readable(&self, path: &Path) -> bool {
+        self.state.lock().unwrap().readable(path)
     }
 
     fn extracted_size(&self, path: &Path) -> Option<u64> {
@@ -103,7 +140,7 @@ impl Payload {
     fn size(&self, path: &Path) -> Option<u64> {
         // Locked throughout, so that the contents are not evicted in between.
         let state = self.state.lock().unwrap();
-        if state.phase == Phase::Ready { self.extracted_size(path) } else { *state.sizes.get(path)? }
+        if state.readable(path) { self.extracted_size(path) } else { *state.sizes.get(path)? }
     }
 
     /// Removes the extracted contents if the drop target has stopped using them. Returns whether it did.
@@ -151,7 +188,8 @@ impl Payload {
         state.used = Instant::now();
     }
 
-    fn wait(&self) -> bool {
+    /// Waits until `path` can be read. Returns whether it can.
+    fn wait(&self, path: &Path) -> bool {
         let state = self.state.lock().unwrap();
         // The target can read before our main loop has seen the drop event.
         let (mut state, _) =
@@ -165,7 +203,8 @@ impl Payload {
                 waker.wake();
             }
         }
-        self.changed.wait_while(state, |s| s.phase == Phase::Extracting).unwrap().phase == Phase::Ready
+        let pending = |s: &mut State| s.phase == Phase::Extracting && !s.readable(path);
+        self.changed.wait_while(state, pending).unwrap().readable(path)
     }
 }
 
@@ -215,7 +254,7 @@ fn dir_item(path: PathBuf) -> Item {
 
 impl Fs {
     /// Answers with `read(extracted file)` once the payload is ready, without blocking the session thread.
-    fn serve(&self, ino: INodeNo, reply: ReplyData, read: impl FnOnce(&Path) -> io::Result<Vec<u8>> + Send + 'static) {
+    fn serve(&self, ino: INodeNo, reply: ReplyData, read: impl Fn(&Path) -> io::Result<Vec<u8>> + Send + 'static) {
         *self.1.lock().unwrap() = Some(Instant::now());
         let found = self
             .0
@@ -225,10 +264,18 @@ impl Fs {
             .and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
         payload.acquire();
-        let ready = payload.phase() == Phase::Ready;
+        let ready = payload.readable(&path);
         let fs = self.clone();
         let answer = move || {
-            let data = if payload.wait() { read(&payload.data.join(path)).ok() } else { None };
+            let mut data = None;
+            while payload.wait(&path) {
+                data = read(&payload.data.join(&path)).ok();
+                // Otherwise a failed extraction removed it meanwhile.
+                if payload.readable(&path) {
+                    break;
+                }
+                data = None;
+            }
             // Remembers the size before the contents can be removed.
             fs.0.lock().unwrap()[ino.0 as usize - 1].attr(ino.0 - 1);
             payload.release();
@@ -280,7 +327,7 @@ impl Fs {
 fn attr(ino: u64, node: &Node) -> FileAttr {
     let i = &node.item;
     let real = match &node.payload {
-        Some(p) if i.kind == Kind::File && p.phase() == Phase::Ready => {
+        Some(p) if i.kind == Kind::File && p.readable(&i.path) => {
             fs::symlink_metadata(p.data.join(&i.path)).ok().map(|m| m.len())
         }
         _ => None,
@@ -339,7 +386,8 @@ impl Filesystem for Fs {
         let fs = self.clone();
         payload.acquire();
         std::thread::spawn(move || {
-            payload.wait();
+            let path = fs.0.lock().unwrap()[i].item.path.clone();
+            payload.wait(&path);
             if payload.phase() == Phase::Failed {
                 reply.error(Errno::EIO);
             } else {
