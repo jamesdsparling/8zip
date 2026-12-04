@@ -57,6 +57,8 @@ pub struct Archive {
 
 pub fn is_tar(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    // The first part of a split archive.
+    let name = name.strip_suffix(".001").unwrap_or(&name);
     let is = |e: &str| name.ends_with(e);
     [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
         || name
@@ -64,8 +66,8 @@ pub fn is_tar(path: &Path) -> bool {
             .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar"].into_iter().any(is))
 }
 
-/// The files that hold the tar archive at `path`: for the first part of a split one (`.tar.001`), all parts up to a missing
-/// one.
+/// The files that hold the tar archive at `path`: for the first part of a split one (`.tar.001`, `.tar.gz.001`), all parts up
+/// to a missing one.
 fn parts(path: &Path) -> Vec<PathBuf> {
     let mut parts = vec![path.to_owned()];
     if path.extension().is_some_and(|e| e == "001") {
@@ -76,6 +78,12 @@ fn parts(path: &Path) -> Vec<PathBuf> {
 
 fn total_size(parts: &[PathBuf]) -> Result<u64, String> {
     parts.iter().map(|p| fs::metadata(p).map(|m| m.len())).sum::<io::Result<u64>>().map_err(|e| e.to_string())
+}
+
+fn ends_with_zero(path: &Path) -> bool {
+    let mut last = [1];
+    let read = File::open(path).and_then(|mut f| f.seek(io::SeekFrom::End(-1)).and_then(|_| f.read_exact(&mut last)));
+    read.is_ok() && last == [0]
 }
 
 /// The type of a compressed tar archive that 7zz has to decompress, as bsdtar doesn't check the gzip checksum, and can
@@ -767,9 +775,16 @@ impl Job {
 
     /// Runs `cmd` with the contents of the tar archive at `path` as its input.
     fn read_tar(&self, cmd: &mut Command, path: &Path) -> Result<Output, String> {
-        // For the others, bsdtar itself is as fast or faster.
-        let kind = compression(path).filter(|k| *k == "bzip2" || *k == "xz" && xz_threads(path) > 1);
-        let input = if kind.is_some() || parts(path).len() > 1 {
+        let parts = parts(path);
+        // For the others, bsdtar itself is as fast or faster. But it fails on zeros after zstd data, which it adds itself
+        // when its output is piped, such as to `split`.
+        let kind = compression(path).filter(|k| match *k {
+            "bzip2" => true,
+            "xz" => xz_threads(path) > 1,
+            "zstd" => parts.last().is_some_and(|p| ends_with_zero(p)),
+            _ => false,
+        });
+        let input = if kind.is_some() || parts.len() > 1 {
             Stdio::piped()
         } else {
             let file = File::open(path).map_err(|e| e.to_string())?;
@@ -2840,6 +2855,48 @@ mod tests {
             let result = job.extract(&a.path, &[], &out, "");
             assert_eq!((result.is_ok(), job.cut_off(), job.partial()), (between, between, !between), "{size}");
             assert!(same(&out, "one"), "{size}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn split_compressed_tar() {
+        let tmp = std::env::temp_dir().join(format!("8zip-split-compressed-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        // Doesn't compress, so there are several parts.
+        let mut random = vec![0; 50_000];
+        File::open("/dev/urandom").unwrap().read_exact(&mut random).unwrap();
+        for name in ["one", "two"] {
+            fs::write(tmp.join(name), &random).unwrap();
+        }
+        for (ext, filter) in
+            [("tar.gz", "--gzip"), ("tgz", "--gzip"), ("tar.xz", "--xz"), ("tar.zst", "--zstd"), ("tar.bz2", "--bzip2")]
+        {
+            // Piped, so bsdtar adds zeros after the compressed data.
+            let pack =
+                Command::new("bsdtar").args(["-cf", "-", filter, "one", "two"]).current_dir(&tmp).output().unwrap();
+            assert!(pack.status.success());
+            let dir = tmp.join(ext);
+            fs::create_dir(&dir).unwrap();
+            for (i, part) in pack.stdout.chunks(20_000).enumerate() {
+                fs::write(dir.join(format!("t.{ext}.{:03}", i + 1)), part).unwrap();
+            }
+            let whole = dir.join(format!("t.{ext}"));
+            fs::write(&whole, &pack.stdout).unwrap();
+            assert_eq!(Archive::open(&whole, "").unwrap().entries.len(), 2, "{ext}");
+            let a = Archive::open(&dir.join(format!("t.{ext}.001")), "").unwrap();
+            let paths: Vec<_> = a.entries.iter().map(|e| e.item.path.as_path()).collect();
+            assert_eq!(paths, [Path::new("one"), Path::new("two")], "{ext}");
+            for (entries, out) in [(&a.entries[..], "listed"), (&[], "all")] {
+                let (job, out) = (Job::default(), dir.join(out));
+                job.extract(&a.path, entries, &out, "").unwrap();
+                assert!(
+                    !job.cut_off() && ["one", "two"].iter().all(|n| fs::read(out.join(n)).unwrap() == random),
+                    "{ext}"
+                );
+            }
+            fs::remove_file(dir.join(format!("t.{ext}.003"))).unwrap();
+            assert!(Job::default().extract(&a.path, &[], &dir.join("cut"), "").is_err(), "{ext}");
         }
         fs::remove_dir_all(tmp).unwrap();
     }
