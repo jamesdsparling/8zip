@@ -244,16 +244,22 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     // bsdtar can tell, so then the size is unknown and the link can't be extracted without its target.
     let listed = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#"));
     let listed = listed.filter(|l| !l.split(|b| *b == b' ').any(|w| w == b"type=dir")).count();
-    let stored = out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a ") && !l.starts_with(b"a d")).count();
-    let repeated = stored != listed;
+    let stored = || out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a ") && !l.starts_with(b"a d"));
+    let (mut seen, mut unsure) = (HashSet::new(), HashSet::new());
+    if stored().count() != listed {
+        unsure.extend(stored().filter_map(|l| stored_file(l, find)).filter(|i| !seen.insert(*i)));
+    }
     let (mut links, mut all_found) = (HashMap::new(), true);
-    for line in out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a h")) {
+    for line in stored().filter(|l| l.starts_with(b"a h")) {
         if let Some((link, target)) = hard_link(line, find) {
             let Entry { name, item: Item { kind, size, .. }, .. } = entries[target].clone();
-            if !repeated {
+            if unsure.contains(&target) {
+                unsure.insert(link);
+                links.remove(&entries[link].name);
+            } else {
                 links.insert(entries[link].name.clone(), name);
             }
-            (entries[link].item.kind, entries[link].item.size) = (kind, size.filter(|_| !repeated));
+            (entries[link].item.kind, entries[link].item.size) = (kind, size.filter(|_| !unsure.contains(&link)));
         } else {
             all_found = false;
         }
@@ -271,24 +277,38 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
 /// spaces, so `find` decides what is a name.
 fn hard_link(line: &[u8], find: impl Fn(&[u8]) -> Option<usize>) -> Option<(usize, usize)> {
     let to = b" link to ";
-    let last_name = |s: &[u8]| (0..s.len()).filter(|i| s[*i] == b' ').find_map(|i| find(&s[i + 1..]));
     (0..line.len())
         .filter(|i| line[*i..].starts_with(to))
-        .find_map(|i| Some((last_name(&line[..i])?, find(&line[i + to.len()..])?)))
+        .find_map(|i| Some((last_name(&line[..i], &find)?, find(&line[i + to.len()..])?)))
 }
 
-/// bsdtar writes special bytes as `\ooo`, and a backslash also as `\\`.
+fn last_name(line: &[u8], find: impl Fn(&[u8]) -> Option<usize>) -> Option<usize> {
+    (0..line.len()).filter(|i| line[*i] == b' ').find_map(|i| find(&line[i + 1..]))
+}
+
+/// The file in any line like that of `hard_link`.
+fn stored_file(line: &[u8], find: impl Fn(&[u8]) -> Option<usize>) -> Option<usize> {
+    match line[2] {
+        b'h' => hard_link(line, find).map(|(link, _)| link),
+        b'l' => (0..line.len()).filter(|i| line[*i..].starts_with(b" -> ")).find_map(|i| last_name(&line[..i], &find)),
+        _ => last_name(line, find),
+    }
+}
+
+/// bsdtar writes special bytes as `\ooo`, and in `-vv` some like in C, such as `\n`.
 fn unescape(s: &[u8]) -> OsString {
     let (mut out, mut i) = (Vec::new(), 0);
     while i < s.len() {
-        let octal = (s[i] == b'\\')
-            .then(|| s.get(i + 1..i + 4))
-            .flatten()
-            .and_then(|o| u8::from_str_radix(std::str::from_utf8(o).ok()?, 8).ok());
-        out.push(octal.unwrap_or(s[i]));
+        let escape = |len| s.get(i + 1..i + len).filter(|_| s[i] == b'\\');
+        let octal = escape(4).and_then(|o| u8::from_str_radix(std::str::from_utf8(o).ok()?, 8).ok());
+        let letter = escape(2).and_then(|c| {
+            let (_, byte) = b"abtnvfr\\".iter().zip(b"\x07\x08\t\n\x0b\x0c\r\\").find(|(l, _)| **l == c[0])?;
+            Some(*byte)
+        });
+        out.push(octal.or(letter).unwrap_or(s[i]));
         i += if octal.is_some() {
             4
-        } else if s[i..].starts_with(br"\\") {
+        } else if letter.is_some() {
             2
         } else {
             1
@@ -898,7 +918,8 @@ mod tests {
         fs::create_dir_all(src.join("z")).unwrap();
         fs::write(src.join("a dir/[x] é"), "hello").unwrap();
         fs::write(src.join("a dir/empty"), "").unwrap();
-        let links = ["z/b", "z/x b", r"z/back\134slash", "z/one link to é"];
+        let links =
+            ["z/b", "z/x b", r"z/back\134slash", r"z/back\nslash", "z/one link to é", "z/\x07\x08\t\n\x0b\x0c\r\x1b"];
         for link in links {
             fs::hard_link(src.join("a dir/[x] é"), src.join(link)).unwrap();
         }
@@ -947,6 +968,19 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("old")).unwrap(), "version 1");
         let alone = Job::default().extract(&a.path, &a.below(&["old".into()]), &tmp.join("alone"), "");
         assert!(alone.is_err(), "must not get the new version");
+
+        // Other files stored twice don't matter, unless a link leads to them. `was link` was a link to `one` first.
+        let sh = "echo one > one && ln one 'to one' && ln one 'was link' && echo log > log && ln -s log sym \
+            && bsdtar -cf ../log.tar one 'to one' 'was link' log sym && rm 'was link' && echo longer > 'was link' \
+            && bsdtar -rf ../log.tar log sym 'was link'";
+        assert!(Command::new("sh").args(["-c", sh]).current_dir(&src).status().unwrap().success());
+        let a = Archive::open(&tmp.join("log.tar"), "").unwrap();
+        for (name, size, text) in [("to one", Some(4), "one\n"), ("was link", None, "longer\n")] {
+            let (dest, entries) = (tmp.join(format!("log {name}")), a.below(&[name.into()]));
+            assert_eq!(entries[0].item.size, size, "{name}");
+            Job::default().extract(&a.path, &entries, &dest, "").unwrap();
+            assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), text);
+        }
 
         // `c` links to `b`, which links to `a`.
         fs::write(src.join("a"), "chain").unwrap();
