@@ -39,6 +39,8 @@ pub struct Entry {
     pub links: Arc<HashMap<OsString, OsString>>,
     /// Whether an extracted file may still be replaced or written again, as the archive has its contents repeatedly.
     pub rewritten: bool,
+    /// Whether archives of this format can have hard links.
+    pub hard_links: bool,
     pub item: Item,
 }
 
@@ -297,6 +299,8 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
     let mut text = decode(&out.stdout);
     // Formats that hold a single file without its name, such as .xz.
     let has = |key: &str| text.lines().any(|l| l.starts_with(key));
+    // 7zz lists this for all files or for none, depending on the format.
+    let hard_links = has("Hard Link = ");
     if has("Packed Size = ") && !has("Path = ") {
         let out = run(Command::new("7zz").args(["l", "-spd", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
         let table = decode(&out.stdout);
@@ -347,6 +351,7 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
                 encrypted: get("Encrypted") == Some("+"),
                 links: Arc::default(),
                 rewritten: false,
+                hard_links,
                 name,
             })
         })
@@ -418,6 +423,7 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
                 encrypted: false,
                 links: Arc::default(),
                 rewritten: false,
+                hard_links: true,
                 name,
             })
         })
@@ -582,6 +588,8 @@ pub struct Job {
     partial: AtomicBool,
     /// Whether the archive is read again after this, so that progress stops halfway.
     read_again: AtomicBool,
+    /// Whether the archive's format is known not to have hard links.
+    no_hard_links: AtomicBool,
     /// The archive, when a tool reads it directly: its position is the progress.
     input: Mutex<Option<File>>,
     /// Gets the files as they are extracted.
@@ -727,6 +735,7 @@ impl Job {
         }
         let all: Vec<&OsString> = entries.iter().map(|e| &e.name).collect();
         let log = self.log(entries);
+        self.no_hard_links.store(entries.first().is_some_and(|e| !e.hard_links), Relaxed);
         if targets.is_subset(&names) {
             return self.run_tool(archive, &all, dest, password, None, log);
         }
@@ -849,6 +858,10 @@ impl Job {
                     // Still reads the list as UTF-8 here, but unlike `-scsUTF-8` accepts other bytes.
                     "-scsWIN",
                     "-sccUTF-8",
+                    // Both allow symlinks with `..` that stay in `dest`, 10 also those to other symlinks. With hard links,
+                    // 10 is not safe: a hard link to a symlink moves it, so it can lead out of `dest`, and the next hard
+                    // link can then be to any file of the user.
+                    if self.no_hard_links.load(Relaxed) { "-snld10" } else { "-snld9" },
                 ])
                 .args(args)
                 .arg("--")
@@ -1432,6 +1445,49 @@ mod tests {
                 }
             }
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn relative_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("8zip-relative-{}", std::process::id()));
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("dir/sub")).unwrap();
+        fs::write(src.join("a"), "a").unwrap();
+        let links = [("dir/b", "../a"), ("dir/c", "b"), ("dir/sub/d", "../../a"), ("dir/sub/e", ".."), ("f", "dir/c")];
+        for (name, target) in links {
+            symlink(target, src.join(name)).unwrap();
+        }
+        let pack = "7zz a -bso0 -snl ../t.7z . && 7zz a -bso0 -snl ../t.zip . &&
+            bsdtar -cf ../t.cpio --format newc a dir f && bsdtar -cf ../t.xar --format xar a dir f";
+        assert!(Command::new("sh").arg("-c").arg(pack).current_dir(&src).status().unwrap().success());
+        for name in ["t.7z", "t.zip", "t.cpio", "t.xar"] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            let dest = tmp.join(format!("{name}-out"));
+            assert_eq!(Job::default().extract(&a.path, &a.entries, &dest, ""), Ok(()), "{name}");
+            for (link, target) in links {
+                assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name}");
+            }
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// `moved` would lead out of the extracted files, and a hard link through it to any file.
+    #[test]
+    fn hard_link_to_symlink() {
+        let tmp = std::env::temp_dir().join(format!("8zip-moved-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("src/dir")).unwrap();
+        symlink("../outside", tmp.join("src/dir/link")).unwrap();
+        fs::hard_link(tmp.join("src/dir/link"), tmp.join("src/moved")).unwrap();
+        let path = tmp.join("t.ova");
+        let mut tar = Command::new("bsdtar");
+        tar.arg("-C").arg(tmp.join("src")).arg("-cf").arg(&path).args(["dir", "moved"]);
+        assert!(tar.status().unwrap().success());
+        let a = Archive::open(&path, "").unwrap();
+        let dest = tmp.join("out");
+        assert!(Job::keeping().extract(&a.path, &a.entries, &dest, "").is_err());
+        assert_eq!(fs::read_link(dest.join("dir/link")).unwrap().as_os_str(), "../outside");
+        assert!(fs::read_link(dest.join("moved")).is_err());
         fs::remove_dir_all(tmp).unwrap();
     }
 
