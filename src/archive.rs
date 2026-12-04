@@ -161,12 +161,14 @@ fn error_text(stderr: &[u8]) -> String {
 
 fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     let out = run(Command::new("7zz").args(["l", "-spd", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
-    let mut text = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    // Names may not be UTF-8, so each byte becomes a character of its own.
+    let decode = |bytes: &[u8]| bytes.iter().map(|b| char::from(*b)).collect::<String>();
+    let mut text = decode(&out.stdout);
     // Formats that hold a single file without its name, such as .xz.
     let has = |key: &str| text.lines().any(|l| l.starts_with(key));
     if has("Packed Size = ") && !has("Path = ") {
         let out = run(Command::new("7zz").args(["l", "-spd", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
-        let table = String::from_utf8_lossy(&out.stdout);
+        let table = decode(&out.stdout);
         let name = default_name(&text, &table).ok_or("7zz did not name the file in the archive")?;
         text = format!("Path = {name}\n{text}");
     }
@@ -178,8 +180,8 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     Ok(text
         .split("\n\n")
         .filter_map(|block| {
-            let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
-            let name = OsString::from(get("Path")?);
+            let get = |key: &str| block.split('\n').find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
+            let name = OsString::from_vec(get("Path")?.chars().map(|c| c as u8).collect());
             let attrs = get("Attributes").unwrap_or("");
             let mode = attrs.split(' ').next_back().unwrap_or("");
             // Windows symlinks have no mode, and those to directories are listed as folders.
@@ -551,10 +553,18 @@ impl Job {
     ) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list = Vec::new();
+        let mut args = Vec::new();
         let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
         for name in names {
             // bsdtar extracts everything below a listed name, and is slow with a long list.
             if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
+                continue;
+            }
+            // 7zz refuses a list with names that aren't UTF-8, and splits lines at `\r` too.
+            if !tar && (name.to_str().is_none() || name.as_bytes().contains(&b'\r')) {
+                let mut arg = OsString::from("-i!");
+                arg.push(name);
+                args.push(arg);
                 continue;
             }
             // 7zz trims unquoted names.
@@ -603,6 +613,7 @@ impl Job {
                     "-sccUTF-8",
                 ])
                 .arg(arg)
+                .args(args)
                 .arg("--")
                 .arg(archive)
                 .stdin(Stdio::piped())
@@ -613,7 +624,7 @@ impl Job {
         let result = written.and_then(|()| self.supervise(&mut cmd, archive, password, log));
         let _ = fs::remove_file(list_path);
         result?;
-        // 7zz succeeds when no name matches. It lists some names differently: those with a newline or not in UTF-8.
+        // 7zz succeeds when no name matches. It lists names with a newline differently.
         if !names.is_empty() && fs::read_dir(dest).map_err(|e| e.to_string())?.next().is_none() {
             return Err("No files were extracted. Their names may contain unsupported characters.".into());
         }
@@ -1013,13 +1024,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("8zip-nothing-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join("f"), "text").unwrap();
-        for (name, filter) in [
-            (&b"caf\xe9.xz"[..], "--xz"),
-            (b"caf\xe9.gz", "--gzip"),
-            (b"new\nline.xz", "--xz"),
-            (b"new\nline.gz", "--gzip"),
-        ] {
-            let path = tmp.join(OsStr::from_bytes(name));
+        for (name, filter) in [("new\nline.xz", "--xz"), ("new\nline.gz", "--gzip")] {
+            let path = tmp.join(name);
             let mut pack = Command::new("bsdtar");
             pack.arg("-cf").arg(&path).args(["--format=raw", filter, "f"]).current_dir(&tmp);
             assert!(pack.status().unwrap().success());
@@ -1028,6 +1034,41 @@ mod tests {
             let dest = tmp.join("out");
             assert!(Job::default().extract(&a.path, &a.entries, &dest, "").is_err(), "{path:?}");
             assert!(!dest.exists(), "{path:?}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn odd_names() {
+        let tmp = std::env::temp_dir().join(format!("8zip-odd-{}", std::process::id()));
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let names = [&b"ok.txt"[..], b"caf\xe9.txt", b"a\rb", b"end\r", "na\u{ef}ve".as_bytes()].map(OsStr::from_bytes);
+        for name in names.iter().chain([&OsStr::new("other")]) {
+            fs::write(src.join(name), name.as_bytes()).unwrap();
+        }
+        for archive in ["t.zip", "t.7z"] {
+            let mut pack = Command::new("7zz");
+            pack.args(["a", "-bso0"]).arg(tmp.join(archive)).arg(".").current_dir(&src);
+            assert!(pack.status().unwrap().success());
+            let a = Archive::open(&tmp.join(archive), "").unwrap();
+            let dest = tmp.join("out").join(archive);
+            Job::default().extract(&a.path, &a.below(&names.map(PathBuf::from)), &dest, "").unwrap();
+            for name in names {
+                assert_eq!(fs::read(dest.join(name)).unwrap(), name.as_bytes(), "{archive} {name:?}");
+            }
+            assert!(!dest.join("other").exists(), "{archive}");
+        }
+        for (name, filter) in [("caf\u{e9}.xz", "--xz"), ("caf\u{e9}.gz", "--gzip")] {
+            // Latin-1
+            let path = tmp.join(OsString::from_vec(name.chars().map(|c| c as u8).collect()));
+            let mut pack = Command::new("bsdtar");
+            pack.arg("-cf").arg(&path).args(["--format=raw", filter, "ok.txt"]).current_dir(&src);
+            assert!(pack.status().unwrap().success());
+            let a = Archive::open(&path, "").unwrap();
+            let dest = tmp.join("out").join(name);
+            Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+            assert_eq!(fs::read(dest.join(OsStr::from_bytes(b"caf\xe9"))).unwrap(), b"ok.txt", "{name}");
         }
         fs::remove_dir_all(tmp).unwrap();
     }
