@@ -43,6 +43,16 @@ pub enum Kind {
     Symlink,
 }
 
+impl Kind {
+    fn file_type(&self) -> FileType {
+        match self {
+            Kind::File => FileType::RegularFile,
+            Kind::Dir => FileType::Directory,
+            Kind::Symlink => FileType::Symlink,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Item {
     pub path: PathBuf,
@@ -363,10 +373,10 @@ fn attr(ino: u64, node: &Node) -> FileAttr {
     };
     let size = real.or(i.size).unwrap_or(0);
     let (uid, gid) = fs::metadata("/proc/self").map(|m| (m.uid(), m.gid())).unwrap_or_default();
-    let (kind, perm) = match i.kind {
-        Kind::File => (FileType::RegularFile, if i.executable { 0o755 } else { 0o644 }),
-        Kind::Dir => (FileType::Directory, 0o755),
-        Kind::Symlink => (FileType::Symlink, 0o777),
+    let perm = match i.kind {
+        Kind::File if !i.executable => 0o644,
+        Kind::File | Kind::Dir => 0o755,
+        Kind::Symlink => 0o777,
     };
     let t = i.mtime;
     FileAttr {
@@ -377,7 +387,7 @@ fn attr(ino: u64, node: &Node) -> FileAttr {
         mtime: t,
         ctime: t,
         crtime: t,
-        kind,
+        kind: i.kind.file_type(),
         perm,
         nlink: 1,
         uid,
@@ -498,8 +508,9 @@ impl Filesystem for Fs {
         let nodes = self.0.lock().unwrap();
         let Some(node) = nodes.get(ino.0 as usize - 1) else { return reply.error(Errno::ENOENT) };
         let dots = [(ino.0, FileType::Directory, OsStr::new(".")), (ino.0, FileType::Directory, OsStr::new(".."))];
+        // Not `attr`: its system calls would run for every child each time the kernel asks for the next part.
         let children =
-            node.children.iter().map(|(name, i)| (i + 1, attr(*i, &nodes[*i as usize]).kind, name.as_os_str()));
+            node.children.iter().map(|(name, i)| (i + 1, nodes[*i as usize].item.kind.file_type(), name.as_os_str()));
         for (n, (ino, kind, name)) in dots.into_iter().chain(children).enumerate().skip(offset as usize) {
             if reply.add(INodeNo(ino), n as u64 + 1, kind, name) {
                 break;
