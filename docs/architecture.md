@@ -17,9 +17,9 @@ The tools' output tells which files are complete (`Log` in `src/archive.rs`). Th
 - files whose extracted size differs from the listed one, and names the tool prints differently.
 
 When the extraction fails, files the target has already copied stay there, and reading any other gives an I/O error:
-Nautilus shows "Error while copying" for that file (empty in the destination at that point; tested with a
-truncated `.tar.gz`, and with one damaged file in a `.7z` and a `.zip`). bsdtar does not check the gzip checksum, so a
-`.tar.gz` with changed bytes that still decompresses is extracted without an error.
+Nautilus shows "Error while copying" for that file (empty in the destination at that point; tested with a truncated
+`.tar.gz`, and with one damaged file in a `.7z` and a `.zip`). Damage that only a checksum shows is found after the
+files before it were served, so those can be corrupt.
 
 | Approach | Nautilus 50 | Thunar 4.20 | Nemo 6.6 | Dolphin 26.04 |
 |---|---|---|---|---|
@@ -37,9 +37,11 @@ truncated `.tar.gz`, and with one damaged file in a `.7z` and a `.zip`). bsdtar 
 
 ## Backends: the right tool per format, two of them
 
-`7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive.rs`). `7zz` lists a `.tar.gz` as
-one inner `.tar`. Both run as subprocesses: cancelling is a kill, and a crash in a decoder cannot take the GUI down.
-Progress is `7zz`'s percentage, or the share of the archive fed to `bsdtar`.
+`7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive.rs`). `7zz` lists a
+`.tar.gz` as one inner `.tar`. For gzip, bzip2, xz and zstd, `7zz` decompresses the tar archive and `bsdtar` reads its
+output: `bsdtar` doesn't check the gzip checksum, and can stop reading before the last checksum of the others. Both run
+as subprocesses: cancelling is a kill, and a crash in a decoder cannot take the GUI down. Progress is `7zz`'s
+percentage, or the share of a tar archive read so far.
 
 Extraction always goes to a new directory and refuses an existing one, so it never overwrites anything.
 The result is then moved into place with a rename that can't replace anything (`place` in `src/archive.rs`).
