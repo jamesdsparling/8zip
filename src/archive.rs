@@ -450,6 +450,7 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
             e.name = name;
         }
     }
+    let others: Vec<OsString> = others.into_iter().map(|o| names.remove(&clean(&o)).unwrap_or(o)).collect();
     set_folders(&mut entries, &others);
     let index: HashMap<PathBuf, usize> = entries.iter().enumerate().map(|(i, e)| (e.item.path.clone(), i)).collect();
     let find = |name: &[u8]| index.get(&clean(&unescape(name))).copied();
@@ -893,7 +894,8 @@ impl Job {
         (!replaced).then_some(Log { payload, entries: paths, linked, left })
     }
 
-    /// Extracts `names` to `dest`; `below` is `Entry::folders`. Hard links get their files from the directory `links` in `dest`, if given.
+    /// Extracts `names` to `dest`; `below` is `Entry::folders`. Hard links get their files from the directory `links` in
+    /// `dest`, if given.
     fn run_tool(
         &self,
         archive: &Path,
@@ -1918,6 +1920,32 @@ mod tests {
             fs::remove_file(list).unwrap();
         }
         remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn pipes_are_not_selected() {
+        let tmp = std::env::temp_dir().join(format!("8zip-pipes-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("src/d ")).unwrap();
+        for name in ["src/d /a", "src/o"] {
+            fs::write(tmp.join(name), "").unwrap();
+        }
+        assert!(Command::new("mkfifo").arg(tmp.join("src/d /p")).status().unwrap().success());
+        let src = tmp.join("src");
+        let inside = src.strip_prefix("/").unwrap();
+        // With absolute names, and with a name that looks like one in bsdtar's list.
+        for (archive, root, dir) in [("absolute.tar", &*src, inside), ("relative.tar", Path::new(""), Path::new(""))] {
+            let mut pack = Command::new("bsdtar");
+            pack.arg("-cPf").arg(tmp.join(archive)).args([root.join("d /a"), root.join("d /p"), root.join("o")]);
+            assert!(pack.current_dir(&src).status().unwrap().success());
+            let a = Archive::open(&tmp.join(archive), "").unwrap();
+            let dest = tmp.join("out").join(archive);
+            let entries = a.below(&[dir.join("d /a")]);
+            assert_eq!(entries.len(), 1, "{archive}");
+            Job::default().extract(&a.path, &entries, &dest, "").unwrap();
+            let found = dest.join(dir).join("d ");
+            assert!(found.join("a").exists() && !found.join("p").exists(), "{archive}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
