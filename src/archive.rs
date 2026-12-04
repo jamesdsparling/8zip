@@ -86,6 +86,11 @@ fn clean(name: &OsString) -> PathBuf {
     Path::new(name).components().filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir)).collect()
 }
 
+/// Where 7zz extracts the file `name`: it drops `..`.
+fn written(name: &OsString) -> PathBuf {
+    clean(name).components().filter(|c| *c != Component::ParentDir).collect()
+}
+
 impl Archive {
     /// `password` is only needed when the file names are encrypted too.
     pub fn open(path: &Path, password: &str) -> Result<Self, String> {
@@ -221,10 +226,23 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
         })
         .collect();
     if !links.is_empty() {
-        let files: HashSet<&OsString> = entries.iter().filter(|e| e.item.kind == Kind::File).map(|e| &e.name).collect();
-        links.retain(|_, target| files.contains(target));
-        let links = Arc::new(links);
-        entries.iter_mut().for_each(|e| e.links = links.clone());
+        let mut stored = HashMap::new();
+        for e in &entries {
+            *stored.entry(written(&e.name)).or_insert(0) += 1;
+        }
+        // 7zz lists links in tar archives without a size. It writes a repeated file to the same one again, also when
+        // that has links, so these have no known size.
+        let mut sizes = HashMap::new();
+        for e in entries.iter_mut().filter(|e| e.item.kind == Kind::File) {
+            let once = stored[&written(&e.name)] == 1;
+            if let Some(size) = links.get(&e.name).and_then(|target| sizes.get(target)) {
+                e.item.size = *size;
+            }
+            sizes.insert(e.name.clone(), e.item.size.filter(|_| once));
+        }
+        links.retain(|_, target| sizes.contains_key(target));
+        let (links, rewritten) = (Arc::new(links), stored.values().any(|n| *n > 1));
+        entries.iter_mut().for_each(|e| (e.links, e.rewritten) = (links.clone(), rewritten));
     }
     Ok(entries)
 }
@@ -580,10 +598,13 @@ impl Job {
             return self.run_tool(archive, &all, dest, password, None, log);
         }
         if !is_tar(archive) {
-            // 7zz only links to files in `dest`: extract them too, and remove them after.
-            let extra: Vec<&OsString> = targets.difference(&names).copied().collect();
+            // 7zz only links to files in `dest`: extract them too, and remove them after. Not those that would replace a
+            // selected file.
+            let selected: HashSet<PathBuf> = names.iter().map(|n| written(n)).collect();
+            let extra = targets.difference(&names).copied().filter(|t| !selected.contains(&written(t)));
+            let extra: Vec<&OsString> = extra.collect();
             let extracted = self.run_tool(archive, &[&all[..], &extra].concat(), dest, password, None, log);
-            let removed = remove_extra(&extra, entries, dest).map_err(|e| e.to_string());
+            let removed = remove_extra(&extra, &selected, dest).map_err(|e| e.to_string());
             return extracted.and(removed).and_then(|()| check_extracted(dest));
         }
         // Not all are selected: extract them to a directory of their own first, and link to them there.
@@ -1053,11 +1074,10 @@ fn check_extracted(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes the files `names`, and the directories only they needed, from `dest`, which has `entries` too.
-fn remove_extra(names: &[&OsString], entries: &[Entry], dest: &Path) -> io::Result<()> {
-    let selected: HashSet<&Path> = entries.iter().map(|e| e.item.path.as_path()).collect();
+/// Removes the files `names`, and the directories only they needed, from `dest`. Keeps the paths `selected`.
+fn remove_extra(names: &[&OsString], selected: &HashSet<PathBuf>, dest: &Path) -> io::Result<()> {
     let root = dest.canonicalize()?;
-    for path in names.iter().map(|n| clean(n)).filter(|p| !selected.contains(p.as_path())) {
+    for path in names.iter().map(|n| written(n)) {
         let parent = path.parent().unwrap_or(Path::new(""));
         // Never through an extracted symlink, which can lead out of `dest`.
         if !dest.join(parent).canonicalize().is_ok_and(|p| p == root.join(parent)) {
@@ -1067,7 +1087,7 @@ fn remove_extra(names: &[&OsString], entries: &[Entry], dest: &Path) -> io::Resu
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        for dir in path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !selected.contains(d)) {
+        for dir in path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !selected.contains(*d)) {
             // Fails when it has other files.
             if fs::remove_dir(root.join(dir)).is_err() {
                 break;
@@ -2082,6 +2102,70 @@ mod tests {
             let link = dest.join(&selection[0]);
             assert_eq!(fs::read_to_string(link).unwrap(), "hello");
         }
+
+        // Made by hand: `link` to `x/b`, and `x/../b`, which 7zz writes to `x/b` too, before or after it.
+        let collide = [
+            "526172211a070100c51a33320301000040839e37150202080408a4830286bfa998000106782f2e2e2f6273656c6563746564c923 \
+             2fff120202050405a48302650d3f4d000103782f626578747261121e12831b0201080400a48302000000000001046c696e6b0705 \
+             040003782f6219b23a3503050000",
+            "526172211a070100c51a333203010000c9232fff120202050405a48302650d3f4d000103782f62657874726140839e3715020208 \
+             0408a4830286bfa998000106782f2e2e2f6273656c6563746564121e12831b0201080400a48302000000000001046c696e6b0705 \
+             040003782f6219b23a3503050000",
+        ];
+        for (n, hex) in collide.into_iter().enumerate() {
+            let a = open(&format!("collide{n}.rar"), hex);
+            let dest = tmp.join(format!("collide{n}"));
+            let selection: Vec<Entry> = a.entries.iter().filter(|e| e.name != "x/b").cloned().collect();
+            assert_eq!(selection.len(), 2);
+            Job::default().extract(&a.path, &selection, &dest, "").unwrap();
+            assert_eq!(fs::read_to_string(dest.join("x/b")).unwrap(), "selected");
+        }
+
+        // Made by hand: `link` to `../victim/f`.
+        let a = open(
+            "dotdot.rar",
+            "526172211a070100c51a33320301000074aeb79a1a0202040404a483025231fb8d00010b2e2e2f76696374696d2f666576696c06 \
+             33fd8a230201100400a48302000000000001046c696e6b0f0504000b2e2e2f76696374696d2f6619b23a3503050000",
+        );
+        let victim = tmp.join("victim");
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("f"), "mine").unwrap();
+        let dest = tmp.join("dotdot");
+        Job::default().extract(&a.path, &a.below(&["link".into()]), &dest, "").unwrap_err();
+        assert!(!dest.exists());
+        // Nor through a symlink.
+        fs::create_dir(&dest).unwrap();
+        std::os::unix::fs::symlink(&victim, dest.join("s")).unwrap();
+        for name in ["../victim/f", "s/f"] {
+            remove_extra(&[&name.into()], &HashSet::new(), &dest).unwrap();
+        }
+        assert_eq!(fs::read_to_string(victim.join("f")).unwrap(), "mine");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// 7zz reads these, and lists hard links without a size.
+    #[test]
+    fn hard_links_in_ova() {
+        let tmp = std::env::temp_dir().join(format!("8zip-ova-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("d")).unwrap();
+        fs::write(tmp.join("d/a"), "hello").unwrap();
+        fs::hard_link(tmp.join("d/a"), tmp.join("link")).unwrap();
+        let pack = |name: &str, files: &[&str]| {
+            let path = tmp.join(name);
+            let tar = Command::new("bsdtar").arg("-C").arg(&tmp).arg("-cf").arg(&path).args(files).status();
+            assert!(tar.unwrap().success());
+            Archive::open(&path, "").unwrap()
+        };
+        let a = pack("t.ova", &["d/a", "link"]);
+        assert!(a.entries.iter().all(|e| e.item.size == Some(5) && !e.rewritten));
+        let dest = tmp.join("out");
+        Job::default().extract(&a.path, &a.below(&["link".into()]), &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("link")).unwrap(), "hello");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        // The second `d/a` is a link to the first.
+        let a = pack("twice.ova", &["d/a", "link", "d/a"]);
+        let link = a.entries.iter().find(|e| e.name == "link").unwrap();
+        assert!(link.item.size.is_none() && link.rewritten);
         fs::remove_dir_all(tmp).unwrap();
     }
 }
