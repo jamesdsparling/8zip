@@ -7,6 +7,9 @@ Decided 2026-12-03, from spikes run against real file managers (`tools/e2e/`).
 Dragged entries are published on a read-only FUSE mount (`$XDG_RUNTIME_DIR/8zip`). Names and sizes exist at once;
 reading a file blocks until the extraction started by the drop has finished that file (`src/lazyfs.rs`).
 
+Dragged items whose names aren't UTF-8 are published a second time under substitute names, because the document portal,
+which GTK targets use, leaves such names out.
+
 The tools' output tells which files are complete (`Log` in `src/archive.rs`). These wait for the whole extraction:
 
 - the last file in a tar archive that isn't empty, so that an archive whose damage only shows at its end can't be
