@@ -87,10 +87,14 @@ fn clean(name: &OsString) -> PathBuf {
 impl Archive {
     /// `password` is only needed when the file names are encrypted too.
     pub fn open(path: &Path, password: &str) -> Result<Self, String> {
-        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
-        let mut entries = if is_tar(&path) { list_tar(&path) } else { list_7z(&path, password) }?;
-        entries.retain(|e| !e.item.path.as_os_str().is_empty());
-        Ok(Self { path, entries, password: RefCell::new(password.into()) })
+        Job::default().open(path, password)
+    }
+
+    /// A tar archive without its entries, as listing them takes long. Only for extracting everything. `None` for other
+    /// archives, which list quickly and may need a password.
+    pub fn unlisted(path: &Path) -> Option<Self> {
+        let path = fs::canonicalize(path).ok().filter(|p| is_tar(p))?;
+        Some(Self { path, entries: Vec::new(), password: RefCell::default() })
     }
 
     /// Entries that are `selection` or below it; all entries when empty.
@@ -220,12 +224,10 @@ fn time(unix: i64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(unix.max(0) as u64)
 }
 
-fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
-    let mut at = OsString::from("@");
-    at.push(path);
+fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
     // mtree does not tell hard links from empty files, `-vv` lists them on stderr. With `-P` also the leading `/` of
     // absolute names, which mtree drops.
-    let out = run(Command::new("bsdtar").args(["-cPvvf", "-", "--format=mtree"]).arg(at), "")?;
+    let out = job.read_tar(Command::new("bsdtar").args(["-cPvvf", "-", "--format=mtree", "@-"]), path)?;
     let mut entries: Vec<Entry> = out
         .stdout
         .split(|b| *b == b'\n')
@@ -262,7 +264,7 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     // An absolute name, not the target of a symlink.
     if out.stderr.windows(4).any(|w| w.ends_with(b" /") && !w.starts_with(b"->")) {
         // bsdtar only finds these with their `/`, and lists them unambiguously with `-t`.
-        let listed = run(Command::new("bsdtar").arg("-tPf").arg(path), "")?.stdout;
+        let listed = job.read_tar(Command::new("bsdtar").args(["-tPf", "-"]), path)?.stdout;
         names.extend(
             listed.split(|b| *b == b'\n').map(|l| unescape(l.strip_suffix(b"/").unwrap_or(l))).map(|n| (clean(&n), n)),
         );
@@ -390,7 +392,7 @@ impl Log {
     }
 }
 
-/// A running extraction, shared between its worker thread and the UI.
+/// A running extraction or listing, shared between its worker thread and the UI.
 #[derive(Default)]
 pub struct Job {
     permille: AtomicU32,
@@ -402,6 +404,8 @@ pub struct Job {
     result: Mutex<Option<Result<(), String>>>,
     /// Whether the archive is read again after this, so that progress stops halfway.
     read_again: AtomicBool,
+    /// The archive, when a tool reads it directly: its position is the progress.
+    input: Mutex<Option<File>>,
     /// Gets the files as they are extracted.
     payload: Option<Arc<Payload>>,
 }
@@ -412,6 +416,10 @@ impl Job {
         Self { payload: Some(payload), ..Self::default() }
     }
     pub fn fraction(&self) -> f64 {
+        if let Some(file) = &mut *self.input.lock().unwrap() {
+            let total = file.metadata().map_or(1, |m| m.len().max(1));
+            return file.stream_position().map_or(0.0, |p| p as f64 / total as f64);
+        }
         self.permille.load(Relaxed) as f64 / 1000.0
     }
     pub fn eta(&self) -> Option<Duration> {
@@ -433,8 +441,37 @@ impl Job {
         }
     }
 
-    /// Extracts `entries` into the new directory `dest`; refuses an existing one, so nothing is ever
-    /// overwritten. Blocks until finished. On failure `dest` is removed.
+    /// Like `Archive::open`, with progress for tar archives.
+    pub fn open(&self, path: &Path, password: &str) -> Result<Archive, String> {
+        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let mut entries = if is_tar(&path) { list_tar(&path, self) } else { list_7z(&path, password) }?;
+        entries.retain(|e| !e.item.path.as_os_str().is_empty());
+        Ok(Archive { path, entries, password: RefCell::new(password.into()) })
+    }
+
+    /// Runs `cmd` with the contents of the tar archive at `path` as its input.
+    fn read_tar(&self, cmd: &mut Command, path: &Path) -> Result<Output, String> {
+        // For the others, bsdtar itself is as fast or faster.
+        let kind = compression(path).filter(|k| *k == "bzip2" || *k == "xz" && xz_threads(path) > 1);
+        let input = if kind.is_some() {
+            Stdio::piped()
+        } else {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            *self.input.lock().unwrap() = Some(file.try_clone().map_err(|e| e.to_string())?);
+            file.into()
+        };
+        let cmd = cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+        let stdin = child.stdin.take();
+        let output = std::thread::spawn(move || child.wait_with_output());
+        let fed = stdin.zip(kind).map_or(Ok(()), |(stdin, kind)| self.feed_decompressed(stdin, path, kind));
+        let out = output.join().unwrap().map_err(|e| e.to_string())?;
+        fed?;
+        if out.status.success() { Ok(out) } else { Err(error_text(&out.stderr)) }
+    }
+
+    /// Extracts `entries` (everything when empty) into the new directory `dest`; refuses an existing one, so nothing is
+    /// ever overwritten. Blocks until finished. On failure `dest` is removed.
     pub fn extract(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
         *self.started.lock().unwrap() = Some(Instant::now());
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
@@ -1104,8 +1141,14 @@ mod tests {
         for (kind, flag) in [("gz", "-z"), ("bz2", "-j"), ("xz", "-J"), ("zst", "--zstd")] {
             let path = tmp.join(format!("t.tar.{kind}"));
             tar(&["-c", flag, "--format", "raw", "-f", &format!("t.tar.{kind}"), "t.tar"]);
-            let a = Archive::open(&path, "").unwrap();
+            let job = Job::default();
+            let a = job.open(&path, "").unwrap();
+            assert!(job.fraction() > 0.9, "{kind}");
             let extract = |to: &str| Job::default().extract(&path, &a.entries, &tmp.join(to), "");
+            let unlisted = Archive::unlisted(&path).unwrap();
+            let all = format!("{kind}-all");
+            assert_eq!(Job::default().extract(&unlisted.path, &unlisted.entries, &tmp.join(&all), ""), Ok(()));
+            assert!(fs::read(tmp.join(all).join("a")).unwrap() == random, "{kind}");
             let good = fs::read(&path).unwrap();
             for padding in [0, 1000] {
                 fs::write(&path, [&good[..], &vec![0; padding]].concat()).unwrap();

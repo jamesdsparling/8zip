@@ -127,6 +127,8 @@ struct Window {
     entry: gtk::Entry,
     toasts: adw::ToastOverlay,
     stack: gtk::Stack,
+    /// How much of the archive is read while it is opened.
+    loading: gtk::ProgressBar,
     items: gio::ListStore,
     selection: gtk::MultiSelection,
     view: gtk::ColumnView,
@@ -319,7 +321,17 @@ impl Window {
                 .build(),
             Some("empty"),
         );
-        stack.add_named(&adw::Spinner::new(), Some("loading"));
+        let loading = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(24)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .build();
+        let progress = gtk::ProgressBar::builder().width_request(240).opacity(0.0).build();
+        loading.append(&adw::Spinner::builder().height_request(64).build());
+        loading.append(&progress);
+        stack.add_named(&loading, Some("loading"));
+        stack.add_named(&adw::Spinner::new(), Some("extracting"));
         stack.add_named(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build(), Some("list"));
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&stack));
@@ -343,6 +355,7 @@ impl Window {
             entry,
             toasts,
             stack,
+            loading: progress,
             items,
             selection,
             view: view.clone(),
@@ -441,7 +454,8 @@ impl Window {
             glib::spawn_future_local(async move {
                 let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
                 if let Some(parent) = dialog.select_folder_future(Some(&w.window)).await.ok().and_then(|f| f.path()) {
-                    w.extract_to(&parent).await;
+                    let Some(archive) = w.archive.borrow().clone() else { return };
+                    w.extract_to(&archive, &w.selected(), &parent).await;
                 }
             });
         });
@@ -826,13 +840,35 @@ impl Window {
     /// window.
     fn open(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: bool) {
         let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
-        self.stack.set_visible_child_name("loading");
         let this = self.clone();
         glib::spawn_future_local(async move {
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let mut extract_here = extract_here;
+            if let Some(archive) = Archive::unlisted(&path).filter(|_| extract_here) {
+                this.stack.set_visible_child_name("extracting");
+                let extracted = this.extract_to(&archive, &[], parent).await;
+                // Unless another archive was opened meanwhile, or is being opened.
+                if this.stack.visible_child_name().as_deref() != Some("extracting") {
+                    return;
+                }
+                if extracted {
+                    return this.window.close();
+                }
+                extract_here = false;
+            }
+            this.stack.set_visible_child_name("loading");
+            let job = Arc::new(Job::default());
+            let (j, bar) = (job.clone(), this.loading.clone());
+            let progress = glib::timeout_add_local(Duration::from_millis(100), move || {
+                // Only tar archives have progress.
+                bar.set_opacity(if j.fraction() > 0.0 { 1.0 } else { 0.0 });
+                bar.set_fraction(j.fraction());
+                glib::ControlFlow::Continue
+            });
             let mut password = String::new();
             let opened = loop {
-                let (p, pw) = (path.clone(), password.clone());
-                let opened = gio::spawn_blocking(move || Archive::open(&p, &pw))
+                let (j, p, pw) = (job.clone(), path.clone(), password.clone());
+                let opened = gio::spawn_blocking(move || j.open(&p, &pw))
                     .await
                     .unwrap_or_else(|_| Err("Could not read the archive".into()));
                 if !opened.as_ref().is_err_and(|e| e == WRONG_PASSWORD) {
@@ -843,6 +879,7 @@ impl Window {
                     None => break Err(None),
                 }
             };
+            progress.remove();
             let opened = opened.and_then(|a| {
                 let missing = || Some(format!("Not found: {}", path.join(&inside).display()));
                 if exists(&a, &inside) { Ok(a) } else { Err(missing()) }
@@ -853,7 +890,7 @@ impl Window {
                     let archive = Rc::new(archive);
                     *this.archive.borrow_mut() = Some(archive.clone());
                     this.reveal(&inside);
-                    if extract_here && this.extract_to(path.parent().unwrap_or(Path::new("/"))).await {
+                    if extract_here && this.extract_to(&archive, &[], parent).await {
                         // Unless another archive was opened meanwhile, or is being opened.
                         let shown = this.archive.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, &archive));
                         if shown && this.stack.visible_child_name().as_deref() == Some("list") {
@@ -899,19 +936,17 @@ impl Window {
         self.toasts.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
     }
 
-    /// Extracts the selection (or everything) into `parent`: a single item as it is, several in a new folder named after
-    /// the archive. Returns whether it succeeded.
-    async fn extract_to(&self, parent: &Path) -> bool {
-        let Some(archive) = self.archive.borrow().clone() else { return false };
+    /// Extracts `paths` (everything when empty) into `parent`: a single item as it is, several in a new folder named
+    /// after the archive. Returns whether it succeeded.
+    async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path) -> bool {
         let name = archive.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let stem = name.split_once(".tar").map_or_else(|| name.rsplit_once('.').map_or(&*name, |s| s.0), |s| s.0);
         let stem = if stem.is_empty() { "archive" } else { stem };
-        let paths = self.selected();
         // The tools drop the `/` of absolute names.
         let depth =
             paths.first().map_or(0, |p| p.strip_prefix("/").unwrap_or(p).components().count().saturating_sub(1));
         let tmp = || parent.join(format!(".8zip-{}", glib::uuid_string_random()));
-        let Some(tmp) = self.extract(&archive, &paths, tmp, None).await else { return false };
+        let Some(tmp) = self.extract(archive, paths, tmp, None).await else { return false };
         match place(&tmp, depth, stem.as_ref()) {
             Ok(dest) => self.toast(&format!("Extracted to {}", dest.display())),
             Err(e) => {
