@@ -112,7 +112,8 @@ impl Archive {
 
     /// Entries that are `selection` or below it; all entries when empty.
     pub fn below(&self, selection: &[PathBuf]) -> Vec<Entry> {
-        let picked = |e: &&Entry| selection.is_empty() || selection.iter().any(|s| e.item.path.starts_with(s));
+        let selected: HashSet<&Path> = selection.iter().map(PathBuf::as_path).collect();
+        let picked = |e: &&Entry| selected.is_empty() || e.item.path.ancestors().any(|p| selected.contains(p));
         self.entries.iter().filter(picked).cloned().collect()
     }
 

@@ -1,6 +1,6 @@
 use adw::prelude::*;
 use eightzip::{
-    archive::{Archive, Job, WRONG_PASSWORD, is_tar, place},
+    archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar, place},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
 };
 use gtk::{gdk, gio, glib};
@@ -1056,7 +1056,14 @@ impl Window {
         dest: impl Fn() -> PathBuf,
         payload: Option<&Arc<Payload>>,
     ) -> Option<(PathBuf, bool)> {
-        let encrypted = archive.below(paths).iter().any(|e| e.encrypted);
+        let mut entries = archive.below(paths);
+        let encrypted = entries.iter().any(|e| e.encrypted);
+        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
+        // tar archives the list leaves out device nodes.
+        if paths.is_empty() && payload.is_none() && !is_tar(&archive.path) {
+            entries.clear();
+        }
+        let entries = Arc::new(entries);
         let mut password = archive.password.borrow().clone();
         let mut wrong = false;
         loop {
@@ -1067,7 +1074,7 @@ impl Window {
                 }
             }
             let dest = dest();
-            match self.run(archive, paths, &dest, &password, payload).await {
+            match self.run(archive, paths, entries.clone(), &dest, &password, payload).await {
                 Ok(cut_off) => {
                     *archive.password.borrow_mut() = password;
                     return Some((dest, cut_off));
@@ -1089,15 +1096,12 @@ impl Window {
         &self,
         archive: &Archive,
         paths: &[PathBuf],
+        entries: Arc<Vec<Entry>>,
         dest: &Path,
         password: &str,
         payload: Option<&Arc<Payload>>,
     ) -> Result<bool, Option<String>> {
         let job = Arc::new(payload.cloned().map_or_else(Job::keeping, Job::serving));
-        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
-        // tar archives the list leaves out device nodes.
-        let everything = paths.is_empty() && payload.is_none() && !is_tar(&archive.path);
-        let entries = if everything { Vec::new() } else { archive.below(paths) };
         let path = archive.path.clone();
         let what = match paths {
             [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
