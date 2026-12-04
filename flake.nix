@@ -12,7 +12,7 @@
       build = with pkgs; [ pkg-config cargo rustc clippy rustfmt rust-analyzer ];
       libs = with pkgs; [ gtk4 libadwaita wayland ];
       # With the free assembler: the default one is unfree too.
-      backends = [ (pkgs._7zz.override { enableUnfree = true; useUasm = false; }) pkgs.libarchive ];
+      backends = [ (pkgs._7zz.override { enableUnfree = true; useUasm = false; }) pkgs.libarchive pkgs.gnutar ];
     in
     {
       packages.x86_64-linux.default = pkgs.rustPlatform.buildRustPackage {

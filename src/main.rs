@@ -676,9 +676,15 @@ impl Window {
     async fn serve(self: Rc<Self>, archive: Rc<Archive>, payload: Arc<Payload>, paths: Vec<PathBuf>, idle: Duration) {
         let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let dropped = version();
+        // A single file that is opened can't lack any.
+        let mut warn = !self.shared.opened.borrow().iter().any(|p| Arc::ptr_eq(p, &payload));
         loop {
-            let ok = self.extract(&archive, &paths, || payload.data.clone(), Some(&payload)).await.is_some();
-            payload.set(if ok { Phase::Ready } else { Phase::Failed });
+            let extracted = self.extract(&archive, &paths, || payload.data.clone(), Some(&payload)).await;
+            payload.set(if extracted.is_some() { Phase::Ready } else { Phase::Failed });
+            if extracted.is_some_and(|(_, cut_off)| cut_off) && std::mem::take(&mut warn) {
+                let (this, archive) = (self.clone(), archive.clone());
+                glib::spawn_future_local(async move { this.warn_cut_off(&archive.path).await });
+            }
             loop {
                 glib::timeout_future_seconds(2).await;
                 let p = payload.clone();
@@ -965,7 +971,7 @@ impl Window {
         let depth =
             paths.first().map_or(0, |p| p.strip_prefix("/").unwrap_or(p).components().count().saturating_sub(1));
         let tmp = || parent.join(format!(".8zip-{}", glib::uuid_string_random()));
-        let Some(tmp) = self.extract(archive, paths, tmp, None).await else { return false };
+        let Some((tmp, cut_off)) = self.extract(archive, paths, tmp, None).await else { return false };
         match place(&tmp, depth, stem.as_ref()) {
             Ok(dest) => self.toast(&format!("Extracted to {}", dest.display())),
             Err(e) => {
@@ -973,7 +979,23 @@ impl Window {
                 return false;
             }
         }
+        if cut_off {
+            self.warn_cut_off(&archive.path).await;
+        }
         true
+    }
+
+    /// Tells that files may be missing from the archive at `path`, until the user closes the message.
+    async fn warn_cut_off(&self, path: &Path) {
+        let body = format!(
+            "“{}” has no end marker. It may have been cut off, so some files may be missing.",
+            printable(&path.file_name().unwrap_or_default().to_string_lossy())
+        );
+        let dialog = adw::AlertDialog::builder().heading("Archive May Be Incomplete").body(body).build();
+        dialog.add_response("close", "_Close");
+        // After a drag the window may be closed already: then the dialog gets one of its own.
+        let _hold = self.shared.app.hold();
+        dialog.choose_future(self.window.is_visible().then_some(&self.window)).await;
     }
 
     /// Asks whether to keep what was extracted from the archive at `path`, although that failed with `error`.
@@ -1024,7 +1046,8 @@ impl Window {
     }
 
     /// Extracts `paths` (everything when empty) into the new directory `dest` names, asking for a password when one is
-    /// needed. `dest` is called after the prompt, as a name may be taken meanwhile. Returns the directory on success.
+    /// needed. `dest` is called after the prompt, as a name may be taken meanwhile. Returns the directory on success, and
+    /// whether the archive may be cut off.
     /// `payload`, when given, holds `dest` and serves each file once it is extracted.
     async fn extract(
         &self,
@@ -1032,7 +1055,7 @@ impl Window {
         paths: &[PathBuf],
         dest: impl Fn() -> PathBuf,
         payload: Option<&Arc<Payload>>,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, bool)> {
         let encrypted = archive.below(paths).iter().any(|e| e.encrypted);
         let mut password = archive.password.borrow().clone();
         let mut wrong = false;
@@ -1045,9 +1068,9 @@ impl Window {
             }
             let dest = dest();
             match self.run(archive, paths, &dest, &password, payload).await {
-                Ok(()) => {
+                Ok(cut_off) => {
                     *archive.password.borrow_mut() = password;
-                    return Some(dest);
+                    return Some((dest, cut_off));
                 }
                 Err(Some(e)) if e == WRONG_PASSWORD => wrong = true,
                 Err(e) => {
@@ -1061,7 +1084,7 @@ impl Window {
     }
 
     /// Runs one extraction and shows its progress. When it fails, the user may keep what was extracted, which counts as
-    /// success. The error is `None` when there is nothing left to tell the user.
+    /// success. The error is `None` when there is nothing left to tell the user. Returns whether the archive may be cut off.
     async fn run(
         &self,
         archive: &Archive,
@@ -1069,7 +1092,7 @@ impl Window {
         dest: &Path,
         password: &str,
         payload: Option<&Arc<Payload>>,
-    ) -> Result<(), Option<String>> {
+    ) -> Result<bool, Option<String>> {
         let job = Arc::new(payload.cloned().map_or_else(Job::keeping, Job::serving));
         // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
         // tar archives the list leaves out device nodes.
@@ -1138,7 +1161,7 @@ impl Window {
                 printable(&first.to_string_lossy())
             ));
         }
-        result
+        result.map(|()| job.cut_off())
     }
 }
 

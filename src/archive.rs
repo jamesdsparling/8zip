@@ -420,6 +420,7 @@ pub struct Job {
     started: Mutex<Option<Instant>>,
     result: Mutex<Option<Result<(), String>>>,
     missing: Mutex<Vec<PathBuf>>,
+    cut_off: AtomicBool,
     /// Whether a failed extraction leaves its files.
     keep: bool,
     partial: AtomicBool,
@@ -460,6 +461,10 @@ impl Job {
     /// What a successful extraction left out, because 7zz can't select names with a line break reliably.
     pub fn missing(&self) -> Vec<PathBuf> {
         self.missing.lock().unwrap().clone()
+    }
+    /// Whether a successful extraction may lack files, as the tar archive has no end marker. Some tools never write one.
+    pub fn cut_off(&self) -> bool {
+        self.cut_off.load(Relaxed)
     }
     /// Whether a failed extraction left files in its directory, for the caller to keep or remove.
     pub fn partial(&self) -> bool {
@@ -526,7 +531,7 @@ impl Job {
         *self.started.lock().unwrap() = Some(Instant::now());
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
         let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
-            let result = self.run(archive, entries, dest, password);
+            let result = self.run(archive, entries, dest, password).and_then(|()| self.check_end(archive));
             let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
             if let Err(e) = &result {
                 if let Some(payload) = &self.payload {
@@ -798,6 +803,31 @@ impl Job {
             }
         }
         others && failed.iter().all(|f| devices.contains(f))
+    }
+
+    /// Finds files that bsdtar left out without an error: it stops at any block of zeros, or where the archive is cut off
+    /// between two files. Only GNU tar tells. Compressed archives have checksums instead.
+    fn check_end(&self, archive: &Path) -> Result<(), String> {
+        if !is_tar(archive) || compression(archive).is_some() {
+            return Ok(());
+        }
+        let mut cmd = Command::new("tar");
+        cmd.args(["-t", "--warning=missing-zero-blocks", "-f", "-"]).env("LC_ALL", "C").env_remove("TAR_OPTIONS");
+        // Fails for what only bsdtar can read, such as other compressions.
+        let Ok(out) = self.read_tar(&mut cmd, archive) else { return Ok(()) };
+        let size = fs::metadata(archive).map_err(|e| e.to_string())?.len();
+        for line in String::from_utf8_lossy(&out.stderr).lines() {
+            if let Some(block) = line.strip_prefix("tar: A lone zero block at ") {
+                // Counted from 1, so this is where the block ends.
+                if block.parse::<u64>().is_ok_and(|b| b * 512 < size) {
+                    return Err("The archive is damaged".into());
+                }
+                self.cut_off.store(true, Relaxed);
+            } else if line.starts_with("tar: Terminating zero blocks missing at ") {
+                self.cut_off.store(true, Relaxed);
+            }
+        }
+        Ok(())
     }
 
     /// Like `feed`, but 7zz decompresses the archive of type `kind`, and checks it.
@@ -1525,6 +1555,42 @@ mod tests {
                 let result = job.extract(&tmp.join(name), entries, &dest, "");
                 assert_eq!(result, Err("The archive is damaged".into()), "{name}, {} entries", entries.len());
                 assert!(!dest.exists());
+            }
+        }
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn end_of_tar() {
+        let tmp = std::env::temp_dir().join(format!("8zip-end-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("d")).unwrap();
+        for (name, size) in [("one", 3000), ("empty", 0), ("two", 3000), ("three", 3000)] {
+            fs::write(tmp.join("d").join(name), vec![b'a'; size]).unwrap();
+        }
+        let mut pack = Command::new("bsdtar");
+        pack.args(["--format", "ustar", "-cf", "t.tar", "d/one", "d/empty", "d/two", "d/three"]).current_dir(&tmp);
+        assert!(pack.status().unwrap().success());
+        let good = fs::read(tmp.join("t.tar")).unwrap();
+        // The headers of `empty`, `two` and `three`.
+        let [empty, two, three] = [3584, 4096, 7680];
+        let without = |at: usize| [&good[..at], &[0; 512], &good[at + 512..]].concat();
+        let damaged = Err("The archive is damaged".to_string());
+        for (name, contents, result, cut_off) in [
+            ("good", good.clone(), Ok(()), false),
+            ("more data after the end", [&good[..], &[b'a'; 2000]].concat(), Ok(()), false),
+            ("no header of an empty file", without(empty), damaged.clone(), false),
+            ("no header", without(two), damaged, false),
+            ("cut off", good[..three].to_vec(), Ok(()), true),
+            ("cut off in the end marker", [&good[..three], &[0; 512]].concat(), Ok(()), true),
+        ] {
+            let path = tmp.join("t.tar");
+            fs::write(&path, contents).unwrap();
+            let listed = Archive::open(&path, "").unwrap().entries;
+            for entries in [&listed[..], &[]] {
+                let (job, dest) = (Job::default(), tmp.join("out"));
+                assert_eq!(job.extract(&path, entries, &dest, ""), result, "{name}");
+                assert_eq!((job.cut_off(), dest.exists()), (cut_off, result.is_ok()), "{name}");
+                let _ = remove_tree(&dest);
             }
         }
         remove_tree(&tmp).unwrap();

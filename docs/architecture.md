@@ -46,6 +46,10 @@ output: `bsdtar` doesn't check the gzip checksum, and can stop reading before th
 as subprocesses: cancelling is a kill, and a crash in a decoder cannot take the GUI down. Progress is `7zz`'s
 percentage, or the share of a tar archive read so far.
 
+After extracting an uncompressed tar archive, GNU `tar` lists it once more: `bsdtar` reports success when it stops early,
+at a block of zeros or where the archive is cut off between two files. Zeros with data after them are an error. A missing
+end marker is only a warning, as a complete archive from some tools looks the same.
+
 Extraction always goes to a new directory and refuses an existing one, so it never overwrites anything.
 The result is then moved into place with a rename that can't replace anything (`place` in `src/archive.rs`).
 
