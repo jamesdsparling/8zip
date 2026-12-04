@@ -1,11 +1,9 @@
 //! Running extractions and listings.
 use super::{
-    Archive, Entry, MAYBE_WRONG, WRONG_PASSWORD,
-    bsdtar::{DAMAGED, SKIPPED, compression, list_tar, tar_error, unescape},
-    clean, error_text, has_contents, is_tar, selection,
-    sevenzip::{
-        check_extracted, is_right_password, list_7z, missing, remove_extra, restore_links, send_password, written,
-    },
+    Archive, Entry, WRONG_PASSWORD,
+    bsdtar::{list_tar, tar_error, unescape},
+    clean, has_contents, is_tar, selection,
+    sevenzip::{check_extracted, list_7z, missing, remove_extra, restore_links, written},
 };
 use crate::lazyfs::{Item, Payload, remove_tree};
 use std::{
@@ -13,7 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek},
+    io::Seek,
     path::{Component, Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::{
@@ -36,7 +34,7 @@ pub(super) struct Log {
 impl Log {
     /// bsdtar prints a name before extracting and ends the line after; `ended` is whether it did. Returns whether `name`
     /// is in the archive.
-    fn extracted(&mut self, name: &[u8], ended: bool) -> bool {
+    pub(super) fn extracted(&mut self, name: &[u8], ended: bool) -> bool {
         let Some(item) = self.entries.get(&clean(&unescape(name))) else { return false };
         if !ended {
             return true;
@@ -301,79 +299,13 @@ impl Job {
         result
     }
 
-    fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, mut log: Option<Log>) -> Result<(), String> {
-        let tar = is_tar(archive);
-        // A file, as its size tells at any time whether 7zz has reported an error.
-        let memory = rustix::fs::memfd_create("errors", rustix::fs::MemfdFlags::CLOEXEC);
-        let mut reported = File::from(memory.map_err(|e| e.to_string())?);
-        let stderr = if tar { Stdio::piped() } else { reported.try_clone().map_err(|e| e.to_string())?.into() };
-        let (stdin, stdout, stderr) = self.start(&self.child, cmd.stderr(stderr))?;
-        let stdin = stdin.unwrap();
-        let mut tar_log = log.take_if(|_| tar);
-        let errors = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let mut stderr = stderr.map(BufReader::new);
-            let lines = std::iter::from_fn(|| {
-                let mut line = Vec::new();
-                stderr.as_mut()?.read_until(b'\n', &mut line).ok().filter(|n| *n > 0).map(|_| line)
-            });
-            for mut line in lines {
-                let ended = line.pop_if(|b| *b == b'\n').is_some();
-                let name = tar_log.as_mut().and_then(|log| Some((log, line.strip_prefix(b"x ")?)));
-                let error = match name {
-                    Some((log, name)) => {
-                        if log.extracted(name, ended) {
-                            continue;
-                        }
-                        name // `name: error`
-                    }
-                    None => &line,
-                };
-                text.extend_from_slice(error);
-                text.push(b'\n');
-                // Also stops bsdtar, which would print this for every 512 bytes until the next header.
-                if text.ends_with(SKIPPED) {
-                    break;
-                }
-            }
-            text
-        });
-        let fed = if !tar {
-            send_password(stdin, password);
-            Ok(())
+    /// Runs `cmd`, which extracts `archive`, until it ends.
+    fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, log: Option<Log>) -> Result<(), String> {
+        if is_tar(archive) {
+            self.supervise_bsdtar(cmd, archive, log)
         } else {
-            match compression(archive) {
-                Some(kind) => self.feed_decompressed(stdin, archive, kind),
-                None => self.feed(stdin, archive),
-            }
-        };
-        if let Some(stdout) = stdout {
-            self.watch(stdout, log.map(|log| (log, &reported)));
+            self.supervise_7zz(cmd, archive, password, log)
         }
-        let mut errors = errors.join().unwrap_or_default();
-        let status = wait(&self.child)?;
-        fed?;
-        if errors.ends_with(SKIPPED) {
-            return Err(DAMAGED.into());
-        }
-        if status.success() {
-            return Ok(());
-        }
-        // No code means it was killed before it could extract everything.
-        if tar && status.code() == Some(1) && self.only_devices_failed(archive, &errors) {
-            return Ok(());
-        }
-        let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
-        if !tar && status.code() == Some(2) {
-            *self.errors.lock().unwrap() = errors.clone();
-        }
-        if !tar && let Some(dest) = cmd.get_current_dir() {
-            let text = String::from_utf8_lossy(&errors);
-            if is_right_password(archive, dest, &text) {
-                return Err(error_text(text.replace(MAYBE_WRONG, " : ").as_bytes()));
-            }
-        }
-        Err(error_text(&errors))
     }
 }
 

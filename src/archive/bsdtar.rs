@@ -1,24 +1,28 @@
 //! Tar archives, with `bsdtar`.
-use super::{Entry, Job, clean, error_text, is_tar, job::wait, set_folders, time};
+use super::{
+    Entry, Job, clean, error_text, is_tar,
+    job::{Log, wait},
+    set_folders, time,
+};
 use crate::lazyfs::{Item, Kind};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Seek, Write},
+    io::{self, BufRead, BufReader, ErrorKind, Read, Seek, Write},
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Output, Stdio},
     sync::{Arc, atomic::Ordering::Relaxed},
 };
 
-pub(super) const DAMAGED: &str = "The archive is damaged";
+const DAMAGED: &str = "The archive is damaged";
 
 const DAMAGED_SPLIT: &str =
     "The archive is damaged or a part is missing. All parts of a split archive must be in the same folder";
 
 /// What bsdtar prints when it skips an entry with a damaged header. Version 3.8.9 still exits with 0 then.
-pub(super) const SKIPPED: &[u8] = b"bsdtar: Retrying...\n";
+const SKIPPED: &[u8] = b"bsdtar: Retrying...\n";
 
 /// The files that hold the tar archive at `path`: for the first part of a split one (`.tar.001`, `.tar.gz.001`), all
 /// parts up to a missing one.
@@ -247,6 +251,29 @@ pub(super) fn unescape(s: &[u8]) -> OsString {
     OsString::from_vec(out)
 }
 
+/// Reads what bsdtar prints while extracting: passes the names to `log`, and returns the errors.
+fn read_errors(stderr: impl Read, mut log: Option<Log>) -> Vec<u8> {
+    let (mut stderr, mut line, mut text) = (BufReader::new(stderr), Vec::new(), Vec::new());
+    while stderr.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let ended = line.pop_if(|b| *b == b'\n').is_some();
+        let name = log.as_mut().and_then(|log| Some((log, line.strip_prefix(b"x ")?)));
+        let error = match name {
+            Some((log, name)) => (!log.extracted(name, ended)).then_some(name), // `name: error`
+            None => Some(&line[..]),
+        };
+        if let Some(error) = error {
+            text.extend_from_slice(error);
+            text.push(b'\n');
+            // Also stops bsdtar, which would print this for every 512 bytes until the next header.
+            if text.ends_with(SKIPPED) {
+                break;
+            }
+        }
+        line.clear();
+    }
+    text
+}
+
 impl Job {
     /// Runs `cmd` with the contents of the tar archive at `path` as its input.
     pub(super) fn read_tar(&self, cmd: &mut Command, path: &Path) -> Result<Output, String> {
@@ -290,8 +317,29 @@ impl Job {
         if out.status.success() { Ok(out) } else { Err(tar_error(path, error_text(&out.stderr), true)) }
     }
 
+    pub(super) fn supervise_bsdtar(&self, cmd: &mut Command, archive: &Path, log: Option<Log>) -> Result<(), String> {
+        let (stdin, _, stderr) = self.start(&self.child, cmd.stderr(Stdio::piped()))?;
+        let (stdin, stderr) = (stdin.unwrap(), stderr.unwrap());
+        let errors = std::thread::spawn(move || read_errors(stderr, log));
+        let fed = match compression(archive) {
+            Some(kind) => self.feed_decompressed(stdin, archive, kind),
+            None => self.feed(stdin, archive),
+        };
+        let errors = errors.join().unwrap_or_default();
+        let status = wait(&self.child)?;
+        fed?;
+        if errors.ends_with(SKIPPED) {
+            return Err(DAMAGED.into());
+        }
+        // No code means it was killed before it could extract everything.
+        if status.success() || status.code() == Some(1) && self.only_devices_failed(archive, &errors) {
+            return Ok(());
+        }
+        Err(error_text(&errors))
+    }
+
     /// Whether bsdtar extracted everything but device nodes, which only root can create, and hard links to them.
-    pub(super) fn only_devices_failed(&self, archive: &Path, errors: &[u8]) -> bool {
+    fn only_devices_failed(&self, archive: &Path, errors: &[u8]) -> bool {
         let find = |line: &[u8], text: &[u8]| line.windows(text.len()).position(|w| w == text);
         let mut failed = Vec::new();
         for line in errors.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
@@ -354,7 +402,7 @@ impl Job {
     }
 
     /// Like `feed`, but 7zz decompresses the archive of type `kind`, and checks it.
-    pub(super) fn feed_decompressed(&self, tar: ChildStdin, archive: &Path, kind: &str) -> Result<(), String> {
+    fn feed_decompressed(&self, tar: ChildStdin, archive: &Path, kind: &str) -> Result<(), String> {
         let mut cmd = Command::new("7zz");
         cmd.args(["x", "-si", "-so", &format!("-t{kind}")]);
         match kind {
@@ -399,7 +447,7 @@ impl Job {
     }
 
     /// Streams the archive to the tool: progress is the share of the archive consumed.
-    pub(super) fn feed(&self, mut stdin: impl Write, archive: &Path) -> Result<(), String> {
+    fn feed(&self, mut stdin: impl Write, archive: &Path) -> Result<(), String> {
         let parts = parts(archive);
         let total = total_size(&parts)?.max(1);
         let start = self.permille.load(Relaxed) as u64;

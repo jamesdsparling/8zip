@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, symlink},
@@ -48,14 +48,14 @@ fn output(cmd: &mut Command, password: &str) -> Result<Output, String> {
 }
 
 /// `7zz` reads the password from stdin when it needs one. As an argument, other users could see it.
-pub(super) fn send_password(mut stdin: impl Write, password: &str) {
+fn send_password(mut stdin: impl Write, password: &str) {
     // Fails when the tool exits without reading it.
     let _ = writeln!(stdin, "{password}");
 }
 
 /// Whether 7zz extracted an encrypted file of `archive` to `dest` intact, or listed encrypted names, so that the password
 /// is right and `errors` are from damage.
-pub(super) fn is_right_password(archive: &Path, dest: &Path, errors: &str) -> bool {
+fn is_right_password(archive: &Path, dest: &Path, errors: &str) -> bool {
     // The password itself failed its check. Files in a zip can have different ones.
     if errors.lines().any(|l| l.starts_with("ERROR: Wrong password : ") || l.ends_with(CANNOT_OPEN)) {
         return false;
@@ -369,6 +369,36 @@ pub(super) fn missing(entries: &[Entry], dest: &Path, dragged: bool) -> Vec<Path
 }
 
 impl Job {
+    pub(super) fn supervise_7zz(
+        &self,
+        cmd: &mut Command,
+        archive: &Path,
+        password: &str,
+        log: Option<Log>,
+    ) -> Result<(), String> {
+        // A file, as its size tells at any time whether 7zz has reported an error.
+        let memory = rustix::fs::memfd_create("errors", rustix::fs::MemfdFlags::CLOEXEC);
+        let mut reported = File::from(memory.map_err(|e| e.to_string())?);
+        let stderr = reported.try_clone().map_err(|e| e.to_string())?;
+        let (stdin, stdout, _) = self.start(&self.child, cmd.stderr(stderr))?;
+        send_password(stdin.unwrap(), password);
+        self.watch(stdout.unwrap(), log.map(|log| (log, &reported)));
+        let status = wait(&self.child)?;
+        if status.success() {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
+        if status.code() == Some(2) {
+            *self.errors.lock().unwrap() = errors.clone();
+        }
+        let text = String::from_utf8_lossy(&errors);
+        if cmd.get_current_dir().is_some_and(|dest| is_right_password(archive, dest, &text)) {
+            return Err(error_text(text.replace(MAYBE_WRONG, " : ").as_bytes()));
+        }
+        Err(error_text(&errors))
+    }
+
     /// 7zz refuses symlinks that may lead out of `dest`, also many that don't. When nothing else went wrong, creates them
     /// now that all files are written. `None` if that fails for any.
     pub(super) fn create_refused(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Option<()> {
@@ -479,7 +509,7 @@ impl Job {
 
     /// Reads 7zz's `-bsp1` output, where ` 42%` is redrawn with backspaces, and the names `-bb1` adds: `- name`, before
     /// a file is extracted. 7zz writes to the file in `log` when that fails, before the next name.
-    pub(super) fn watch(&self, mut stdout: impl Read, log: Option<(Log, &File)>) {
+    fn watch(&self, mut stdout: impl Read, log: Option<(Log, &File)>) {
         let start = self.permille.load(Relaxed);
         let (mut buf, mut text, mut current) = ([0; 4096], Vec::new(), None);
         while let Ok(n @ 1..) = stdout.read(&mut buf) {
