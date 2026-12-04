@@ -1117,11 +1117,20 @@ impl Job {
                 && e.item.size == Some(1)
                 && fs::symlink_metadata(dest.join(written(&e.name))).is_err()
         };
-        let links: Vec<&Entry> = entries.iter().filter(lost).collect();
+        let mut links: Vec<&Entry> = entries.iter().filter(lost).collect();
         if links.is_empty() {
             return Ok(());
         }
-        let targets = self.read_targets(archive, &links, links.len(), password);
+        let read = |links: &[&Entry]| {
+            // This can take as long as the extraction did, as in `create_refused`.
+            self.permille.store(500, Relaxed);
+            self.read_targets(archive, links, links.len(), password)
+        };
+        let targets = read(&links).or_else(|| {
+            // 7zz lists a line break in a name as `_`, and can't select such names.
+            links.retain(|e| !e.name.as_bytes().contains(&b'_'));
+            read(&links)
+        });
         let root = dest.canonicalize().map_err(|e| e.to_string())?;
         for (e, _) in links.iter().zip(targets.unwrap_or_default()).filter(|(_, target)| *target == b'/') {
             let path = written(&e.name);
@@ -1691,7 +1700,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("8zip-root-links-{}", std::process::id()));
         fs::create_dir_all(tmp.join("src/dir")).unwrap();
         fs::write(tmp.join("src/a"), "a").unwrap();
-        let links = [("root", "/"), ("dir/root", "/"), ("b", "a"), ("refused", "../a")];
+        let links = [("root", "/"), ("dir/root", "/"), ("b", "a"), ("refused", "../a"), ("new\nline", "a")];
         for (name, target) in links {
             symlink(target, tmp.join("src").join(name)).unwrap();
         }
