@@ -569,6 +569,56 @@ impl Log {
 /// What bsdtar prints when it skips an entry with a damaged header. Version 3.8.9 still exits with 0 then.
 const SKIPPED: &[u8] = b"bsdtar: Retrying...\n";
 
+/// The arguments that make bsdtar (after `-T`) or 7zz select `names`, and the list file they refer to, to remove after.
+fn selection(tar: bool, names: &[&OsString]) -> Result<(Vec<OsString>, PathBuf), String> {
+    let mut list = Vec::new();
+    let (mut args, mut args_size) = (Vec::new(), 0);
+    let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
+    for name in names {
+        // bsdtar extracts everything below a listed name, and is slow with a long list.
+        if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
+            continue;
+        }
+        // 7zz also splits the list at `\r`.
+        if !tar && name.as_bytes().contains(&b'\r') {
+            let mut arg = OsString::from("-i!");
+            arg.push(name);
+            // The system limits the arguments to 2 MiB. `missing` finds what is left out.
+            args_size += arg.len() + 9;
+            if args_size < 1 << 20 {
+                args.push(arg);
+            }
+            continue;
+        }
+        // 7zz trims unquoted names.
+        if !tar {
+            list.push(b'"');
+        }
+        for b in name.as_bytes() {
+            if tar && b"*?[]$\\".contains(b) {
+                list.push(b'\\');
+            }
+            list.push(*b);
+        }
+        list.extend(if tar { &b"\0"[..] } else { b"\"\n" });
+    }
+    let (list_file, _) = gtk::gio::File::new_tmp(Some("8zip-XXXXXX")).map_err(|e| e.to_string())?;
+    let list_path = list_file.path().unwrap();
+    let mut arg = OsString::from(if tar { "" } else { "-i@" });
+    arg.push(&list_path);
+    if !tar {
+        // Without a list, 7zz extracts everything; it refuses an empty one.
+        args.extend((!list.is_empty()).then_some(arg));
+    } else {
+        args.push(arg);
+    }
+    if let Err(e) = fs::write(&list_path, list) {
+        let _ = fs::remove_file(list_path);
+        return Err(e.to_string());
+    }
+    Ok((args, list_path))
+}
+
 /// A running extraction or listing, shared between its worker thread and the UI.
 #[derive(Default)]
 pub struct Job {
@@ -788,51 +838,13 @@ impl Job {
         log: Option<Log>,
     ) -> Result<(), String> {
         let tar = is_tar(archive);
-        let mut list = Vec::new();
-        let (mut args, mut args_size) = (Vec::new(), 0);
-        let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
-        for name in names {
-            // bsdtar extracts everything below a listed name, and is slow with a long list.
-            if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
-                continue;
-            }
-            // 7zz also splits the list at `\r`.
-            if !tar && name.as_bytes().contains(&b'\r') {
-                let mut arg = OsString::from("-i!");
-                arg.push(name);
-                // The system limits the arguments to 2 MiB. `missing` finds what is left out.
-                args_size += arg.len() + 9;
-                if args_size < 1 << 20 {
-                    args.push(arg);
-                }
-                continue;
-            }
-            // 7zz trims unquoted names.
-            if !tar {
-                list.push(b'"');
-            }
-            for b in name.as_bytes() {
-                if tar && b"*?[]$\\".contains(b) {
-                    list.push(b'\\');
-                }
-                list.push(*b);
-            }
-            list.extend(if tar { &b"\0"[..] } else { b"\"\n" });
-        }
-        let (list_file, _) = gtk::gio::File::new_tmp(Some("8zip-XXXXXX")).map_err(|e| e.to_string())?;
-        let list_path = list_file.path().unwrap();
-        let mut arg = OsString::from(if tar { "" } else { "-i@" });
-        arg.push(&list_path);
-        if !tar {
-            // Without a list, 7zz extracts everything; it refuses an empty one.
-            args.extend((!list.is_empty()).then_some(arg.clone()));
-        }
+        let (args, list_path) = selection(tar, names)?;
         let mut cmd = if tar {
             let mut c = Command::new("bsdtar");
             c.args(["-xf", "-", "--null", "-C"])
                 .arg(dest)
                 .arg("-T")
-                .arg(arg)
+                .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null());
             if log.is_some() {
@@ -864,8 +876,7 @@ impl Job {
                 .stdout(Stdio::piped());
             c
         };
-        let written = fs::write(&list_path, list).map_err(|e| e.to_string());
-        let result = written.and_then(|()| self.supervise(&mut cmd, archive, password, log));
+        let result = self.supervise(&mut cmd, archive, password, log);
         let _ = fs::remove_file(list_path);
         result?;
         if names.is_empty() { Ok(()) } else { check_extracted(dest) }
@@ -922,7 +933,7 @@ impl Job {
             }
         };
         if let Some(stdout) = stdout {
-            self.watch(stdout, log, &reported);
+            self.watch(stdout, log.map(|log| (log, &reported)));
         }
         let mut errors = errors.join().unwrap_or_default();
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
@@ -984,26 +995,34 @@ impl Job {
 
     /// The targets of `links` one after another, if they have `total` bytes as listed.
     fn read_targets(&self, archive: &Path, links: &[&Entry], total: usize, password: &str) -> Option<Vec<u8>> {
+        let names: Vec<&OsString> = links.iter().map(|e| &e.name).collect();
+        let (args, list_path) = selection(false, &names).ok()?;
         let mut cmd = Command::new("7zz");
-        cmd.args(["x", "-so", "-spd", "-sccUTF-8"]);
-        for e in links {
-            let mut arg = OsString::from("-i!");
-            arg.push(&e.name);
-            cmd.arg(arg);
-        }
-        cmd.arg("--").arg(archive).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut child = cmd.spawn().ok()?;
-        let (stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
+        cmd.args(["x", "-so", "-spd", "-bsp2", "-scsWIN", "-sccUTF-8"]).args(args).arg("--").arg(archive);
+        // This can take as long as the extraction did, when the links are at the end of a solid archive.
+        self.permille.store(500, Relaxed);
+        let targets = self.read_output(&mut cmd, total, password);
+        let _ = fs::remove_file(list_path);
+        targets.filter(|t| t.len() == total)
+    }
+
+    /// What 7zz prints, up to just over `total` bytes. It has to write its progress to stderr.
+    fn read_output(&self, cmd: &mut Command, total: usize, password: &str) -> Option<Vec<u8>> {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+        let (stdin, stdout, stderr) = (child.stdin.take()?, child.stdout.take()?, child.stderr.take()?);
         *self.child.lock().unwrap() = Some(child);
         if self.is_cancelled() {
             self.cancel();
         }
-        send_password(stdin, password);
-        let mut targets = Vec::new();
-        // 7zz ends when it prints more, as the pipe is closed.
-        let read = stdout.take(total as u64 + 1).read_to_end(&mut targets);
+        let mut output = Vec::new();
+        let read = std::thread::scope(|s| {
+            s.spawn(|| self.watch(stderr, None));
+            send_password(stdin, password);
+            // 7zz ends when it prints more, as the pipe is closed.
+            stdout.take(total as u64 + 1).read_to_end(&mut output)
+        });
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().ok()?;
-        (read.is_ok() && status.success() && targets.len() == total).then_some(targets)
+        (read.is_ok() && status.success()).then_some(output)
     }
 
     /// Whether bsdtar extracted everything but device nodes, which only root can create, and hard links to them.
@@ -1150,15 +1169,16 @@ impl Job {
     }
 
     /// Reads 7zz's `-bsp1` output, where ` 42%` is redrawn with backspaces, and the names `-bb1` adds: `- name`, before
-    /// a file is extracted. 7zz writes to `errors` when that fails, before the next name.
-    fn watch(&self, mut stdout: impl Read, log: Option<Log>, errors: &File) {
+    /// a file is extracted. 7zz writes to the file in `log` when that fails, before the next name.
+    fn watch(&self, mut stdout: impl Read, log: Option<(Log, &File)>) {
+        let start = self.permille.load(Relaxed);
         let (mut buf, mut text, mut current) = ([0; 4096], Vec::new(), None);
         while let Ok(n @ 1..) = stdout.read(&mut buf) {
             for b in &buf[..n] {
                 match b {
                     b'\x08' => text.clear(),
                     b'\n' => {
-                        if let (Some(log), Some(name)) = (&log, text.strip_prefix(b"- ")) {
+                        if let (Some((log, errors)), Some(name)) = (&log, text.strip_prefix(b"- ")) {
                             // Symlinks wait for `restore_links`.
                             if let Some(done) = current.take().filter(|i: &&Item| i.kind != Kind::Symlink)
                                 && errors.metadata().is_ok_and(|m| m.len() == 0)
@@ -1172,7 +1192,7 @@ impl Job {
                     b'%' => {
                         let number = std::str::from_utf8(&text).ok().and_then(|t| t.trim().parse::<u32>().ok());
                         if let Some(number @ ..=100) = number {
-                            self.permille.fetch_max(number * 10, Relaxed);
+                            self.permille.fetch_max(start + number * (1000 - start) / 100, Relaxed);
                         }
                         text.push(b'%');
                     }
@@ -1568,6 +1588,26 @@ mod tests {
                 }
             }
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn many_refused_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("8zip-many-refused-{}", std::process::id()));
+        let dir = ["d".repeat(250).as_str(); 4].join("/");
+        fs::create_dir_all(tmp.join("src").join(&dir)).unwrap();
+        // Their names take more than the 2 MiB that the system allows for arguments.
+        let names: Vec<String> = (0..2500).map(|n| format!("{dir}/{n}")).collect();
+        for name in &names {
+            symlink("../a", tmp.join("src").join(name)).unwrap();
+        }
+        let mut add = Command::new("7zz");
+        add.args(["a", "-bso0", "-snl", "../t.7z", "."]).current_dir(tmp.join("src"));
+        assert!(add.status().unwrap().success());
+        let a = Archive::open(&tmp.join("t.7z"), "").unwrap();
+        let dest = tmp.join("out");
+        assert_eq!(Job::default().extract(&a.path, &a.entries, &dest, ""), Ok(()));
+        assert!(names.iter().all(|n| fs::read_link(dest.join(n)).unwrap().as_os_str() == "../a"));
         fs::remove_dir_all(tmp).unwrap();
     }
 
