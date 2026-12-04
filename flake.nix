@@ -4,10 +4,15 @@
   outputs =
     { nixpkgs, ... }:
     let
-      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      pkgs = import nixpkgs {
+        system = "x86_64-linux";
+        # For RAR: 7zz then contains unRAR code, which has a licence of its own.
+        config.allowUnfreePredicate = p: nixpkgs.lib.getName p == "7zz";
+      };
       build = with pkgs; [ pkg-config cargo rustc clippy rustfmt rust-analyzer ];
       libs = with pkgs; [ gtk4 libadwaita wayland ];
-      backends = with pkgs; [ _7zz libarchive ];
+      # With the free assembler: the default one is unfree too.
+      backends = [ (pkgs._7zz.override { enableUnfree = true; useUasm = false; }) pkgs.libarchive ];
     in
     {
       packages.x86_64-linux.default = pkgs.rustPlatform.buildRustPackage {

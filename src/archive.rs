@@ -46,7 +46,9 @@ fn is_tar(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let is = |e: &str| name.ends_with(e);
     [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
-        || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(stem, _)| stem.ends_with(".tar") && ![".7z", ".zip", ".rar"].into_iter().any(is))
 }
 
 /// The type of a compressed tar archive that 7zz has to decompress, as bsdtar doesn't check the gzip checksum, and can
@@ -180,10 +182,12 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
             let name = OsString::from(get("Path")?);
             let attrs = get("Attributes").unwrap_or("");
             let mode = attrs.split(' ').next_back().unwrap_or("");
-            let kind = if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') {
-                Kind::Dir
-            } else if mode.starts_with('l') {
+            // Windows symlinks have no mode, and those to directories are listed as folders.
+            let symlink = mode.starts_with('l') || get("Symbolic Link").is_some_and(|target| !target.is_empty());
+            let kind = if symlink {
                 Kind::Symlink
+            } else if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') {
+                Kind::Dir
             } else {
                 Kind::File
             };
@@ -1470,6 +1474,55 @@ mod tests {
             }
             Job::default().extract(&a.path, &a.entries, &dest, password).unwrap();
             assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "secret text", "{name}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Only the unfree RAR can create these, so they are from libarchive's tests.
+    #[test]
+    fn rar() {
+        let tmp = std::env::temp_dir().join(format!("8zip-rar-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        let open = |name: &str, hex: &str| {
+            let hex: Vec<u8> = hex.bytes().filter(|b| *b != b' ').collect();
+            let byte = |h: &[u8]| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap();
+            fs::write(tmp.join(name), hex.chunks(2).map(byte).collect::<Vec<_>>()).unwrap();
+            Archive::open(&tmp.join(name), "").unwrap()
+        };
+        // test_read_format_rar4_solid_encrypted.rar: compressed.
+        let a = open(
+            "t.tar.rar",
+            "526172211a07003bd07308000d00000000000000216174c4943200300000001200000002556e5aee645776581d33050020000000 \
+            612e747874000000000000000000f0fc4c1bdc4ccb6013d89a1143f1839e01e6e878042e9177e307e10f8b717a13643fc671a01c \
+            8b33d87621898ab7191339cd80ce365674d49432001000000012000000028514faa9675776581d33050020000000622e7478748f \
+            16d5c84150acf500b072a0348ab5ed06aa09fdafd8afcf2b335ff87bc32374d4943200100000001200000002353d9a946e577658 \
+            1d33050020000000632e74787469b2269c812260b600b03e482d907d61f724aefbf9e0441b0da1fd9eacdd3674d4943200100000 \
+            00120000000225e1ba264d6476581d33050020000000642e747874a32e1ae4aedb05cd00f0fb618f7ea32c0e078155276d39dc30 \
+            8e1aa6a6c43d7b00400700",
+        );
+        assert!(a.entries.len() == 4 && a.entries.iter().all(|e| e.encrypted));
+        let dest = tmp.join("encrypted");
+        let wrong = Job::default().extract(&a.path, &a.entries, &dest, "wrong");
+        assert_eq!(wrong.err().as_deref(), Some(WRONG_PASSWORD));
+        Job::default().extract(&a.path, &a.entries, &dest, "password").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("d.txt")).unwrap(), "This is from d.txt");
+
+        // test_read_format_rar5_unicode.rar: a file, a hard link and a Windows symlink.
+        let a = open(
+            "links.rar",
+            "526172211a070100f3e182eb0b01050700060101808080003cfd32102802030b8d00048d0020e6c6e6eb8000000cf09f918bf09f \
+            8c8e2e7478740a030246897856f2ebd90148656c6c6f2c20776f726c642123d98b084802031c00040d20000000008000001de292 \
+            bde29390e293a1e2939320e29381e29398e2939de2939a2e7478740a030246897856f2ebd901100504000cf09f918bf09f8c8e2e \
+            74787490d1ce476102031c000400a0080000000080000035f09d92aef09d938ef09d9382f09d92b7f09d919cf09d9381f09d92be \
+            f09d92b820f09d90bff09d92bef09d9383f09d93802e7478740a03021e5c7a9e04ecd901100502000cf09f918bf09f8c8e2e7478 \
+            741d77565103050400",
+        );
+        let kinds: Vec<Kind> = a.entries.iter().map(|e| e.item.kind.clone()).collect();
+        assert!(kinds == [Kind::File, Kind::File, Kind::Symlink]);
+        let dest = tmp.join("links");
+        Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+        for e in &a.entries {
+            assert_eq!(fs::read_to_string(dest.join(&e.item.path)).unwrap(), "Hello, world!");
         }
         fs::remove_dir_all(tmp).unwrap();
     }
