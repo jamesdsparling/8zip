@@ -30,8 +30,8 @@ pub struct Entry {
     pub encrypted: bool,
     /// All hard links in a tar archive, from `name` to the `name` each links to. Shared by its entries.
     pub links: Arc<HashMap<OsString, OsString>>,
-    /// Whether the archive has several versions of some files: an extracted one may still be replaced.
-    pub repeated: bool,
+    /// Whether an extracted file may still be replaced or written again, as the archive has its contents repeatedly.
+    pub rewritten: bool,
     pub item: Item,
 }
 
@@ -185,7 +185,7 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
                 },
                 encrypted: get("Encrypted") == Some("+"),
                 links: Arc::default(),
-                repeated: false,
+                rewritten: false,
                 name,
             })
         })
@@ -238,7 +238,7 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
                 },
                 encrypted: false,
                 links: Arc::default(),
-                repeated: false,
+                rewritten: false,
                 name,
             })
         })
@@ -285,7 +285,9 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
         }
     }
     let links = Arc::new(links);
-    entries.iter_mut().for_each(|e| (e.links, e.repeated) = (links.clone(), repeated));
+    // A hard link with its own copy of the contents is listed as a file. bsdtar writes them to the linked file again.
+    let rewritten = repeated || !all_found || stored().any(|l| l.starts_with(b"a -") && hard_link(l, find).is_some());
+    entries.iter_mut().for_each(|e| (e.links, e.rewritten) = (links.clone(), rewritten));
     if !all_found {
         // Any of these may be a hard link with contents.
         entries.iter_mut().filter(|e| e.item.size == Some(0)).for_each(|e| e.item.size = None);
@@ -341,20 +343,33 @@ fn unescape(s: &[u8]) -> OsString {
 struct Log {
     payload: Arc<Payload>,
     entries: HashMap<PathBuf, Item>,
-    /// Files and links not complete yet.
+    /// Hard links and the files they link to: these wait for the whole extraction.
+    linked: HashSet<PathBuf>,
+    /// Files with contents that are not complete yet.
     left: usize,
 }
 
+/// Whether a target reads the contents: it never does for an empty file.
+fn has_contents(item: &Item) -> bool {
+    item.kind == Kind::File && item.size != Some(0)
+}
+
 impl Log {
-    /// bsdtar prints a name before extracting and ends the line after. Returns whether `name` is in the archive.
-    fn extracted(&mut self, name: &[u8]) -> bool {
+    /// bsdtar prints a name before extracting and ends the line after; `ended` is whether it did. Returns whether `name`
+    /// is in the archive.
+    fn extracted(&mut self, name: &[u8], ended: bool) -> bool {
         let Some(item) = self.entries.get(&clean(&unescape(name))) else { return false };
-        if item.kind != Kind::Dir {
-            self.left = self.left.saturating_sub(1);
-            // Damage may only show at the end of the archive. Without the last file, the target can't miss it.
-            if self.left > 0 {
-                self.payload.complete(item);
-            }
+        if !ended {
+            return true;
+        }
+        if !has_contents(item) {
+            self.payload.complete(item);
+            return true;
+        }
+        self.left = self.left.saturating_sub(1);
+        // Damage may only show at the end of the archive. Without the last file, the target can't miss it.
+        if self.left > 0 && !self.linked.contains(&item.path) {
+            self.payload.complete(item);
         }
         true
     }
@@ -454,10 +469,15 @@ impl Job {
 
     fn log(&self, entries: &[Entry]) -> Option<Log> {
         let payload = self.payload.clone()?;
-        let left = entries.iter().filter(|e| e.item.kind != Kind::Dir).count();
+        let left = entries.iter().filter(|e| has_contents(&e.item)).count();
         let paths: HashMap<PathBuf, Item> = entries.iter().map(|e| (e.item.path.clone(), e.item.clone())).collect();
-        let repeated = paths.len() < entries.len() || entries.iter().any(|e| e.repeated);
-        (!repeated).then_some(Log { payload, entries: paths, left })
+        // 7zz drops `..` from names, so such a file can replace another one too.
+        let up = |e: &Entry| e.item.path.components().any(|c| c == Component::ParentDir);
+        let replaced = paths.len() < entries.len() || entries.iter().any(|e| e.rewritten || up(e));
+        let linked = entries
+            .first()
+            .map_or_else(HashSet::new, |e| e.links.iter().flat_map(|(a, b)| [clean(a), clean(b)]).collect());
+        (!replaced).then_some(Log { payload, entries: paths, linked, left })
     }
 
     /// Extracts `names` to `dest`. Hard links get their files from the directory `links` in `dest`, if given.
@@ -551,11 +571,17 @@ impl Job {
         let mut tar_log = log.take_if(|_| tar);
         let errors = std::thread::spawn(move || {
             let mut text = Vec::new();
-            for line in stderr.into_iter().flat_map(|e| BufReader::new(e).split(b'\n')).map_while(Result::ok) {
+            let mut stderr = stderr.map(BufReader::new);
+            let lines = std::iter::from_fn(|| {
+                let mut line = Vec::new();
+                stderr.as_mut()?.read_until(b'\n', &mut line).ok().filter(|n| *n > 0).map(|_| line)
+            });
+            for mut line in lines {
+                let ended = line.pop_if(|b| *b == b'\n').is_some();
                 let name = tar_log.as_mut().and_then(|log| Some((log, line.strip_prefix(b"x ")?)));
                 let error = match name {
                     Some((log, name)) => {
-                        if log.extracted(name) {
+                        if log.extracted(name, ended) {
                             continue;
                         }
                         name // `name: error`
@@ -1052,6 +1078,41 @@ mod tests {
         }
         let repeated = Archive::open(&tmp.join("t-repeated.tar"), "").unwrap();
         assert_eq!(extract(&repeated, ""), (true, [false; 4]), "a later version may replace any of them");
+        // 7zz drops the `..`, so that this could replace another file.
+        sh("bsdtar --format zip -cf ../t-up.zip -s ',^top/c,top/x/../c,' top");
+        let up = Archive::open(&tmp.join("t-up.zip"), "").unwrap();
+        assert_eq!(extract(&up, ""), (true, [false; 4]), "{:?}", up.entries);
+        sh("touch empty && bsdtar -cf ../t-empty.tar top/[ab]* top/[cd]* empty");
+        let empty = Archive::open(&tmp.join("t-empty.tar"), "").unwrap();
+        assert_eq!(extract(&empty, ""), (true, [true, true, true, false]), "nobody reads an empty file");
+
+        // A hard link with its own copy of the contents: bsdtar writes them to the file it links to, again.
+        let mut tar = fs::read(tmp.join("t.tar")).unwrap();
+        let at = tar.windows(10).position(|w| w == b"top/c.txt\0").unwrap();
+        let header = &mut tar[at..at + 512];
+        header[156] = b'1';
+        header[157..157 + 13].copy_from_slice(b"top/a 50%.txt");
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|b| *b as u32).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        fs::write(tmp.join("t-linked.tar"), tar).unwrap();
+        let linked = Archive::open(&tmp.join("t-linked.tar"), "").unwrap();
+        assert_eq!(extract(&linked, ""), (true, [false; 4]), "{:?}", linked.entries);
+        sh("ln top/a* hard && bsdtar -cf ../t-hard.tar top/[ab]* top/[cd]* hard");
+        let hard = Archive::open(&tmp.join("t-hard.tar"), "").unwrap();
+        assert_eq!(extract(&hard, ""), (true, [false, true, true, true]), "linked files wait");
+
+        // bsdtar was stopped while it extracted the second file.
+        let archive = Archive::open(&tmp.join("t.tar"), "").unwrap();
+        let payload = Payload::new(tmp.join("src"));
+        payload.set(crate::lazyfs::Phase::Extracting);
+        let job = Job::serving(payload.clone());
+        let mut stopped = Command::new("sh");
+        stopped.args(["-c", "cat > /dev/null; printf 'x top/a 50%%.txt\\nx top/c.txt' >&2; exit 1"]);
+        stopped.stdin(Stdio::piped()).stdout(Stdio::null());
+        assert!(job.supervise(&mut stopped, &archive.path, "", job.log(&archive.entries)).is_err());
+        assert_eq!(names.map(|n| payload.readable(&Path::new("top").join(n))), [true, false, false, false]);
+
         let encrypted = Archive::open(&tmp.join("t-encrypted.zip"), "").unwrap();
         assert_eq!(extract(&encrypted, "wrong"), (false, [false; 4]));
         for name in ["t.7z", "t.zip"] {

@@ -9,8 +9,11 @@ reading a file blocks until the extraction started by the drop has finished that
 
 The tools' output tells which files are complete (`Log` in `src/archive.rs`). These wait for the whole extraction:
 
-- the last file of a tar archive, so that one whose damage only shows at its end can't be served completely;
-- everything, when the archive stores a file more than once: a later version replaces the earlier one;
+- the last file in a tar archive that isn't empty, so that an archive whose damage only shows at its end can't be
+  served completely;
+- everything, when a tool may touch a finished file again: the archive stores a file more than once, has hard links with
+  their own copy of the contents (bsdtar writes them to the linked file again), or has names with `..` (7zz drops it);
+- hard links and the files they link to;
 - files whose extracted size differs from the listed one, and names the tool prints differently.
 
 When the extraction fails, files the target has already copied stay there, and reading any other gives an I/O error:

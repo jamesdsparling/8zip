@@ -388,12 +388,21 @@ impl Filesystem for Fs {
         payload.acquire();
         std::thread::spawn(move || {
             let path = fs.0.lock().unwrap()[i].item.path.clone();
-            payload.wait(&path);
-            if payload.phase() == Phase::Failed {
-                reply.error(Errno::EIO);
-            } else {
-                let (ttl, attr) = fs.0.lock().unwrap()[i].attr(i as u64);
-                reply.attr(&ttl, &attr);
+            loop {
+                let extracted = payload.wait(&path);
+                let (known, (ttl, attr)) = {
+                    let node = &mut fs.0.lock().unwrap()[i];
+                    let attr = node.attr(i as u64);
+                    (!node.unsized_file(), attr)
+                };
+                if known || payload.phase() == Phase::Hover {
+                    reply.attr(&ttl, &attr);
+                } else if extracted && !payload.readable(&path) {
+                    continue; // A failed extraction took it back meanwhile.
+                } else {
+                    reply.error(Errno::EIO);
+                }
+                break;
             }
             payload.release();
         });
