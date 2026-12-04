@@ -425,37 +425,40 @@ impl Window {
                 view.scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
             }
         });
-        let w = this.clone();
-        view.connect_activate(move |_, n| match item_of(w.selection.item(n)) {
-            Some(i) if i.kind == Kind::Dir => w.show(i.path),
-            Some(i) if i.kind == Kind::File => {
-                glib::spawn_future_local(w.clone().launch(i.path));
+        let w = Rc::downgrade(&this);
+        view.connect_activate(move |_, n| {
+            let Some(w) = w.upgrade() else { return };
+            match item_of(w.selection.item(n)) {
+                Some(i) if i.kind == Kind::Dir => w.show(i.path),
+                Some(i) if i.kind == Kind::File => _ = glib::spawn_future_local(w.launch(i.path)),
+                _ => {}
             }
-            _ => {}
         });
         this.connect_path(&cancel);
-        let w = this.clone();
+        let w = Rc::downgrade(&this);
         this.up.connect_clicked(move |_| {
+            let Some(w) = w.upgrade() else { return };
             let parent = w.dir.borrow().parent().map(Path::to_path_buf);
             w.show(parent.unwrap_or_default());
         });
-        let w = this.clone();
+        let w = Rc::downgrade(&this);
         open.connect_clicked(move |_| {
-            let w = w.clone();
+            let Some(w) = w.upgrade() else { return };
             glib::spawn_future_local(async move {
                 if let Ok(file) = gtk::FileDialog::new().open_future(Some(&w.window)).await {
                     w.open(file, PathBuf::new(), false);
                 }
             });
         });
-        let w = this.clone();
+        let w = Rc::downgrade(&this);
         this.extract.connect_clicked(move |_| {
-            let w = w.clone();
+            let Some(w) = w.upgrade() else { return };
+            // The window may close before the dialog does.
+            let (Some(archive), paths) = (w.archive.borrow().clone(), w.selected()) else { return };
             glib::spawn_future_local(async move {
                 let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
                 if let Some(parent) = dialog.select_folder_future(Some(&w.window)).await.ok().and_then(|f| f.path()) {
-                    let Some(archive) = w.archive.borrow().clone() else { return };
-                    w.extract_to(&archive, &w.selected(), &parent).await;
+                    w.extract_to(&archive, &paths, &parent).await;
                 }
             });
         });
@@ -463,6 +466,15 @@ impl Window {
         this.window.connect_close_request(move |_| {
             s.linger();
             glib::Propagation::Proceed
+        });
+        // The other handlers hold weak references, as they would keep the window in memory. This one lasts until it closes.
+        let owner = Cell::new(Some(this.clone()));
+        this.window.connect_unrealize(move |_| {
+            let Some(w) = owner.take() else { return };
+            // Drops are served for longer, which keeps the window but doesn't need its list.
+            w.archive.take();
+            w.counts.take();
+            w.items.remove_all();
         });
         this
     }
@@ -477,8 +489,9 @@ impl Window {
         text: fn(&Self, &Item) -> String,
     ) {
         let factory = gtk::SignalListItemFactory::new();
-        let this = self.clone();
+        let this = Rc::downgrade(self);
         factory.connect_setup(move |_, cell| {
+            let Some(this) = this.upgrade() else { return };
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let label =
@@ -492,8 +505,9 @@ impl Window {
             this.add_drag(&row, cell, main);
             cell.set_child(Some(&row));
         });
-        let this = self.clone();
+        let this = Rc::downgrade(self);
         factory.connect_bind(move |_, cell| {
+            let Some(this) = this.upgrade() else { return };
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
             let (Some(item), Some(row)) = (item_of(cell.item()), cell.child()) else { return };
             if let Some(image) = row.first_child().and_downcast::<gtk::Image>() {
@@ -508,12 +522,12 @@ impl Window {
             label.set_xalign(if this.nautilus() { xalign } else { 0.0 });
             label.set_label(&text(&this, &item));
         });
-        let this = self.clone();
+        let this = Rc::downgrade(self);
         view.append_column(
             &gtk::ColumnViewColumn::builder()
                 .title(title)
                 .factory(&factory)
-                .sorter(&sorter(move |a, b| compare(&this, a, b)))
+                .sorter(&sorter(move |a, b| this.upgrade().map_or(Ordering::Equal, |w| compare(&w, a, b))))
                 .expand(main)
                 .resizable(true)
                 .build(),
@@ -542,8 +556,9 @@ impl Window {
     /// other rows. Drags from elsewhere select.
     fn add_drag(self: &Rc<Self>, widget: &gtk::Box, cell: &gtk::ListItem, main: bool) {
         let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
-        let (view, c) = (self.view.clone(), cell.downgrade());
+        let (view, c) = (self.view.downgrade(), cell.downgrade());
         source.connect_begin(move |source, sequence| {
+            let Some(view) = view.upgrade() else { return };
             let on_name = || {
                 let (row, (x, _)) = (source.widget()?, source.point(sequence)?);
                 let (icon, name) = (row.first_child()?.compute_bounds(&row)?, row.last_child()?.compute_bounds(&row)?);
@@ -558,12 +573,16 @@ impl Window {
                 source.set_state(gtk::EventSequenceState::Denied);
             }
         });
-        let view = self.view.clone();
-        source.connect_end(move |_, _| view.set_enable_rubberband(true));
+        let view = self.view.downgrade();
+        source.connect_end(move |_, _| {
+            if let Some(view) = view.upgrade() {
+                view.set_enable_rubberband(true);
+            }
+        });
         let dragged: Dragged = Rc::default();
-        let (this, cell, d) = (self.clone(), cell.downgrade(), dragged.clone());
+        let (this, cell, d) = (Rc::downgrade(self), cell.downgrade(), dragged.clone());
         source.connect_prepare(move |_, _, _| {
-            let cell = cell.upgrade()?;
+            let (this, cell) = (this.upgrade()?, cell.upgrade()?);
             if !cell.is_selected() {
                 this.selection.select_item(cell.position(), true);
             }
@@ -590,14 +609,16 @@ impl Window {
             *d.borrow_mut() = Some((payload, paths));
             Some(offer)
         });
-        let this = self.clone();
+        let this = Rc::downgrade(self);
         source.connect_drag_begin(move |_, drag| {
-            let (this, dragged) = (this.clone(), dragged.clone());
+            let Some(this) = this.upgrade() else { return };
+            // The window may close before the drop.
+            let Some(archive) = this.archive.borrow().clone() else { return };
+            let dragged = dragged.clone();
             drag.connect_drop_performed(move |_| {
                 let Some((payload, paths)) = dragged.take() else { return };
-                let Some(archive) = this.archive.borrow().clone() else { return payload.set(Phase::Failed) };
                 payload.set(Phase::Extracting);
-                glib::spawn_future_local(this.clone().serve(archive, payload, paths, IDLE));
+                glib::spawn_future_local(this.clone().serve(archive.clone(), payload, paths, IDLE));
             });
         });
         widget.add_controller(source);
@@ -707,8 +728,12 @@ impl Window {
     fn connect_path(self: &Rc<Self>, cancel: &gtk::Button) {
         let action = |name: &str, run: fn(&Rc<Self>)| {
             let action = gio::SimpleAction::new(name, None);
-            let w = self.clone();
-            action.connect_activate(move |_, _| run(&w));
+            let w = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(w) = w.upgrade() {
+                    run(&w);
+                }
+            });
             self.window.add_action(&action);
         };
         action("edit-location", |w| {
@@ -723,8 +748,9 @@ impl Window {
             }
         });
         action("select-all", |w| _ = w.selection.select_all());
-        let w = self.clone();
+        let w = Rc::downgrade(self);
         let update = move |entry: &gtk::Entry| {
+            let Some(w) = w.upgrade() else { return };
             let same = w.location().is_some_and(|p| p.to_string_lossy() == entry.text().as_str());
             let (icon, tooltip) =
                 if same { ("edit-clear-symbolic", "Clear Entry") } else { ("go-next-symbolic", "Go to Location") };
@@ -740,8 +766,9 @@ impl Window {
                 entry.emit_activate();
             }
         });
-        let w = self.clone();
+        let w = Rc::downgrade(self);
         self.entry.connect_activate(move |entry| {
+            let Some(w) = w.upgrade() else { return };
             let text = entry.text();
             w.close_entry();
             let base = w.location().unwrap_or_else(glib::home_dir);
@@ -756,15 +783,20 @@ impl Window {
                 _ => text.into(),
             };
             match gio::File::for_commandline_arg_and_cwd(&text, base).path() {
-                Some(path) => _ = glib::spawn_future_local(w.clone().go(path)),
+                Some(path) => _ = glib::spawn_future_local(w.go(path)),
                 None => w.toast("Only local archives can be opened"),
             }
         });
-        let w = self.clone();
-        cancel.connect_clicked(move |_| w.close_entry());
-        let w = self.clone();
+        let w = Rc::downgrade(self);
+        let close = move || {
+            if let Some(w) = w.upgrade() {
+                w.close_entry();
+            }
+        };
+        let c = close.clone();
+        cancel.connect_clicked(move |_| c());
         let escape = gtk::CallbackAction::new(move |_, _| {
-            w.close_entry();
+            close();
             glib::Propagation::Stop
         });
         let keys = gtk::ShortcutController::new();
@@ -846,8 +878,12 @@ impl Window {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let (button, part) = path_button(&name, root, path == location);
             if path != location {
-                let (w, path) = (self.clone(), path.to_path_buf());
-                button.connect_clicked(move |_| _ = glib::spawn_future_local(w.clone().go(path.clone())));
+                let (w, path) = (Rc::downgrade(self), path.to_path_buf());
+                button.connect_clicked(move |_| {
+                    if let Some(w) = w.upgrade() {
+                        glib::spawn_future_local(w.go(path.clone()));
+                    }
+                });
             }
             self.path.prepend(&part);
             if is_root {
