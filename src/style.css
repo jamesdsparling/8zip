@@ -1,0 +1,32 @@
+/* The list style that looks like the list view of Nautilus. Both styles share the widgets. */
+columnview.nautilus {
+  padding: 0 24px;
+}
+
+columnview.nautilus > listview {
+  --accent-bg-color: #959595;
+  border-spacing: 8px;
+  padding: 16px 0 24px;
+}
+
+columnview.nautilus > listview > row {
+  border-radius: 9px;
+}
+
+/* The drag source is the box in the cell, so the box has the padding. */
+columnview.nautilus > listview > row > cell {
+  padding: 0;
+}
+
+columnview.nautilus > listview > row > cell > box {
+  padding: 6px;
+}
+
+columnview.nautilus > listview image {
+  -gtk-icon-size: 32px;
+}
+
+columnview.nautilus > listview .secondary {
+  font-feature-settings: "tnum";
+  opacity: var(--dim-opacity);
+}

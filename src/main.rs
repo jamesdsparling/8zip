@@ -6,6 +6,7 @@ use eightzip::{
 use gtk::{gdk, gio, glib};
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap},
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::Command,
@@ -18,6 +19,9 @@ const APP_ID: &str = "dev.eightzip.EightZip";
 
 /// The command-line option, and the hint that passes it to the running instance.
 const EXTRACT_HERE: &str = "extract-here";
+
+/// The setting for the list style, and the application action that switches it.
+const NAUTILUS_STYLE: &str = "nautilus-style";
 
 /// How long a file opened in another application stays available unused. Slow applications read it late.
 const OPENED_IDLE: Duration = Duration::from_secs(60);
@@ -125,6 +129,8 @@ struct Window {
     extract: gtk::Button,
     archive: RefCell<Option<Rc<Archive>>>,
     dir: RefCell<PathBuf>,
+    /// How many items each folder in the list holds.
+    counts: RefCell<HashMap<PathBuf, usize>>,
 }
 
 fn item_of(object: Option<glib::Object>) -> Option<Item> {
@@ -150,6 +156,15 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&open);
         header.pack_start(&up);
+        let menu = gio::Menu::new();
+        menu.append(Some("_Nautilus List Style"), Some(&format!("app.{NAUTILUS_STYLE}")));
+        header.pack_end(
+            &gtk::MenuButton::builder()
+                .icon_name("open-menu-symbolic")
+                .tooltip_text("Main Menu")
+                .menu_model(&menu)
+                .build(),
+        );
         header.pack_end(&extract);
         let stack = gtk::Stack::new();
         stack.add_named(
@@ -189,16 +204,38 @@ impl Window {
             extract,
             archive: RefCell::default(),
             dir: RefCell::default(),
+            counts: RefCell::default(),
         });
-        this.column(&view, "Name", true, |i| i.path.file_name().unwrap_or_default().to_string_lossy().into());
-        this.column(&view, "Size", false, |i| match (&i.kind, i.size) {
+        this.column(&view, "Name", true, 0.0, |_, i| i.path.file_name().unwrap_or_default().to_string_lossy().into());
+        this.column(&view, "Size", false, 0.0, |w, i| match (&i.kind, i.size) {
             (Kind::File, Some(size)) => glib::format_size(size).into(),
+            (Kind::Dir, _) if w.nautilus() => match w.counts.borrow().get(&i.path).copied().unwrap_or(0) {
+                1 => "1 item".into(),
+                n => format!("{n} items"),
+            },
             _ => String::new(),
         });
-        this.column(&view, "Modified", false, |i| {
+        this.column(&view, "Modified", false, 1.0, |w, i| {
             let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            glib::DateTime::from_unix_local(unix).and_then(|t| t.format("%x %H:%M")).map_or(String::new(), Into::into)
+            let Ok(time) = glib::DateTime::from_unix_local(unix) else { return String::new() };
+            let relative = || relative_date(&time, &glib::DateTime::now_local().ok()?);
+            let relative = if w.nautilus() { relative() } else { None };
+            relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
         });
+        let (w, v) = (Rc::downgrade(&this), view.downgrade());
+        let restyle = move || {
+            let (Some(w), Some(view)) = (w.upgrade(), v.upgrade()) else { return };
+            if w.nautilus() {
+                view.add_css_class("nautilus");
+            } else {
+                view.remove_css_class("nautilus");
+            }
+            // Fills the cells again. The selection belongs to the model.
+            view.set_model(None::<&gtk::MultiSelection>);
+            view.set_model(Some(&w.selection));
+        };
+        restyle();
+        shared.app.connect_action_state_changed(Some(NAUTILUS_STYLE), move |_, _, _| restyle());
         let w = this.clone();
         view.connect_activate(move |_, n| match item_of(w.items.item(n)) {
             Some(i) if i.kind == Kind::Dir => w.show(i.path),
@@ -239,7 +276,14 @@ impl Window {
         this
     }
 
-    fn column(self: &Rc<Self>, view: &gtk::ColumnView, title: &str, main: bool, text: fn(&Item) -> String) {
+    fn column(
+        self: &Rc<Self>,
+        view: &gtk::ColumnView,
+        title: &str,
+        main: bool,
+        xalign: f32,
+        text: fn(&Self, &Item) -> String,
+    ) {
         let factory = gtk::SignalListItemFactory::new();
         let this = self.clone();
         factory.connect_setup(move |_, cell| {
@@ -248,12 +292,16 @@ impl Window {
             if main {
                 row.append(&gtk::Image::new());
             }
-            row.append(
-                &gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build(),
-            );
+            let label =
+                gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+            if !main {
+                label.add_css_class("secondary");
+            }
+            row.append(&label);
             this.add_drag(&row, cell);
             cell.set_child(Some(&row));
         });
+        let this = self.clone();
         factory.connect_bind(move |_, cell| {
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
             let (Some(item), Some(row)) = (item_of(cell.item()), cell.child()) else { return };
@@ -265,11 +313,18 @@ impl Window {
                 };
                 image.set_from_gicon(&gio::content_type_get_icon(&mime));
             }
-            row.last_child().and_downcast::<gtk::Label>().unwrap().set_label(&text(&item));
+            let label = row.last_child().and_downcast::<gtk::Label>().unwrap();
+            label.set_xalign(if this.nautilus() { xalign } else { 0.0 });
+            label.set_label(&text(&this, &item));
         });
         view.append_column(
             &gtk::ColumnViewColumn::builder().title(title).factory(&factory).expand(main).resizable(true).build(),
         );
+    }
+
+    /// Whether the list looks like the one in Nautilus.
+    fn nautilus(&self) -> bool {
+        self.shared.app.action_state(NAUTILUS_STYLE).and_then(|s| s.get()).unwrap_or(false)
     }
 
     fn selected(&self) -> Vec<PathBuf> {
@@ -442,6 +497,19 @@ impl Window {
     fn show(&self, dir: PathBuf) {
         let Some(archive) = self.archive.borrow().clone() else { return };
         let rows: Vec<_> = archive.children(&dir).into_iter().map(glib::BoxedAnyObject::new).collect();
+        // Each item counts once, however many entries are below it.
+        let mut found = BTreeSet::new();
+        let mut counts = HashMap::new();
+        for e in &archive.entries {
+            let Ok(path) = e.item.path.strip_prefix(&dir) else { continue };
+            let mut parts = path.components();
+            if let (Some(folder), Some(item)) = (parts.next(), parts.next())
+                && found.insert((folder, item))
+            {
+                *counts.entry(dir.join(folder)).or_default() += 1;
+            }
+        }
+        *self.counts.borrow_mut() = counts;
         self.items.splice(0, self.items.n_items(), &rows);
         self.selection.unselect_all();
         self.up.set_sensitive(!dir.as_os_str().is_empty());
@@ -583,6 +651,24 @@ impl Window {
     }
 }
 
+/// How long ago `time` was, worded as in Nautilus. `None` for the future.
+fn relative_date(time: &glib::DateTime, now: &glib::DateTime) -> Option<String> {
+    let day = |t: &glib::DateTime| {
+        let midnight = glib::DateTime::from_utc(t.year(), t.month(), t.day_of_month(), 0, 0, 0.0).ok()?;
+        Some(midnight.to_unix() / 86400)
+    };
+    let ago = |n: i64, unit: &str| if n == 1 { format!("Last {unit}") } else { format!("{n} {unit}s ago") };
+    Some(match day(now)? - day(time)? {
+        0 => time.format("Today, %H:%M").ok()?.into(),
+        1 => time.format("Yesterday, %H:%M").ok()?.into(),
+        n @ 2..7 => ago(n, "day"),
+        n @ 7..31 => ago(n / 7, "week"),
+        n @ 31..365 => ago(n * 10 / 304, "month"),
+        n @ 365.. => ago((n * 100 / 36525).max(1), "year"),
+        _ => return None,
+    })
+}
+
 fn duration(t: Duration) -> String {
     match t.as_secs() {
         s @ 0..60 => format!("{} s", s + 1),
@@ -603,7 +689,21 @@ fn main() -> glib::ExitCode {
     let s = shared.clone();
     let error = Rc::new(RefCell::new(None));
     let e = error.clone();
-    app.connect_startup(move |_| *e.borrow_mut() = s.mount().err());
+    app.connect_startup(move |app| {
+        *e.borrow_mut() = s.mount().err();
+        let css = gtk::CssProvider::new();
+        css.load_from_string(include_str!("style.css"));
+        let display = gdk::Display::default().expect("GTK has a display");
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        // Uninstalled, as in the development shell, there is no schema: the choice then lasts until the exit.
+        let schema = gio::SettingsSchemaSource::default().and_then(|s| s.lookup(APP_ID, true));
+        if schema.is_some() {
+            app.add_action(&gio::Settings::new(APP_ID).create_action(NAUTILUS_STYLE));
+        } else {
+            let action = gio::SimpleAction::new_stateful(NAUTILUS_STYLE, None, &false.to_variant());
+            app.add_action(&action);
+        }
+    });
     let s = shared.clone();
     let present = move |file: Option<&gio::File>, extract_here: bool| {
         let w = Window::new(&s);
@@ -645,7 +745,27 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::printable;
+    use super::{glib, printable, relative_date};
+
+    #[test]
+    fn relative_dates() {
+        let date = |s| glib::DateTime::from_iso8601(s, Some(&glib::TimeZone::utc())).unwrap();
+        let now = date("2026-03-15T12:00:00Z");
+        for (time, text) in [
+            ("2026-03-15T00:05:00Z", Some("Today, 00:05")),
+            ("2026-03-14T23:55:00Z", Some("Yesterday, 23:55")),
+            ("2026-03-09T12:00:00Z", Some("6 days ago")),
+            ("2026-03-08T12:00:00Z", Some("Last week")),
+            ("2026-03-01T12:00:00Z", Some("2 weeks ago")),
+            ("2026-02-12T12:00:00Z", Some("Last month")),
+            ("2025-09-10T12:00:00Z", Some("6 months ago")),
+            ("2025-03-15T12:00:00Z", Some("Last year")),
+            ("2016-01-01T12:00:00Z", Some("10 years ago")),
+            ("2026-03-16T00:00:00Z", None),
+        ] {
+            assert_eq!(relative_date(&date(time), &now).as_deref(), text, "{time}");
+        }
+    }
 
     #[test]
     fn printable_names() {

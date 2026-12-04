@@ -18,11 +18,13 @@
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./examples ./data ];
         };
         cargoLock.lockFile = ./Cargo.lock;
-        nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
+        nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 glib ];
         buildInputs = libs;
         # The tests need FUSE, which the build sandbox lacks: tools/check.sh runs them.
         doCheck = false;
         postInstall = ''
+          install -Dm644 data/*.gschema.xml -t $out/share/glib-2.0/schemas
+          glib-compile-schemas $out/share/glib-2.0/schemas
           install -Dm644 data/*.desktop -t $out/share/applications
           install -Dm644 data/*.svg -t $out/share/icons/hicolor/scalable/apps
           install -Dm644 data/*.py -t $out/share/nautilus-python/extensions
