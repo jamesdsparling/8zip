@@ -139,22 +139,35 @@ struct Window {
     counts: RefCell<HashMap<PathBuf, u64>>,
 }
 
+/// Sorts names as Nautilus does: by number where they have one, and those that start with `.` or `#` last.
+type NameKey = (bool, glib::FilenameCollationKey);
+
+fn name_key(name: &str) -> NameKey {
+    (name.starts_with(['.', '#']), name.into())
+}
+
+/// An item of the list.
+struct Row {
+    item: Item,
+    name: NameKey,
+}
+
+impl Row {
+    fn new(item: Item) -> Self {
+        let name = name_key(&item.path.file_name().unwrap_or_default().to_string_lossy());
+        Self { item, name }
+    }
+}
+
 fn item_of(object: Option<glib::Object>) -> Option<Item> {
-    Some(object?.downcast::<glib::BoxedAnyObject>().ok()?.borrow::<Item>().clone())
+    Some(object?.downcast::<glib::BoxedAnyObject>().ok()?.borrow::<Row>().item.clone())
 }
 
-/// A sorter for the items of the list.
-fn sorter(compare: impl Fn(&Item, &Item) -> Ordering + 'static) -> gtk::CustomSorter {
+fn sorter(compare: impl Fn(&Row, &Row) -> Ordering + 'static) -> gtk::CustomSorter {
     gtk::CustomSorter::new(move |a, b| {
-        let item = |o: &glib::Object| o.downcast_ref::<glib::BoxedAnyObject>().unwrap().clone();
-        compare(&item(a).borrow(), &item(b).borrow()).into()
+        let row = |o: &glib::Object| o.downcast_ref::<glib::BoxedAnyObject>().unwrap().clone();
+        compare(&row(a).borrow(), &row(b).borrow()).into()
     })
-}
-
-/// Ignores case, like `Archive::children`.
-fn compare_names(a: &Item, b: &Item) -> Ordering {
-    let (a, b) = (a.path.to_string_lossy(), b.path.to_string_lossy());
-    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 fn button(icon: &str, tooltip: &str) -> gtk::Button {
@@ -255,7 +268,7 @@ impl Window {
         let view = gtk::ColumnView::builder().enable_rubberband(true).build();
         // Folders stay first when the order of a column is reversed.
         let order = gtk::MultiSorter::new();
-        order.append(sorter(|a, b| (a.kind != Kind::Dir).cmp(&(b.kind != Kind::Dir))));
+        order.append(sorter(|a, b| (a.item.kind != Kind::Dir).cmp(&(b.item.kind != Kind::Dir))));
         order.append(view.sorter().unwrap());
         let selection = gtk::MultiSelection::new(Some(gtk::SortListModel::new(Some(items.clone()), Some(order))));
         let (open, up, extract) = (
@@ -345,7 +358,7 @@ impl Window {
             "Name",
             true,
             0.0,
-            |_, a, b| compare_names(a, b),
+            |_, a, b| a.name.cmp(&b.name),
             |_, i| i.path.file_name().unwrap_or_default().to_string_lossy().into(),
         );
         view.sort_by_column(view.columns().item(0).and_downcast_ref(), gtk::SortType::Ascending);
@@ -354,7 +367,7 @@ impl Window {
             "Size",
             false,
             0.0,
-            |w, a, b| w.size(a).cmp(&w.size(b)),
+            |w, a, b| w.size(&a.item).cmp(&w.size(&b.item)),
             |w, i| match (&i.kind, i.size) {
                 (Kind::File, Some(size)) => glib::format_size(size).into(),
                 (Kind::Dir, _) if w.nautilus() => match w.size(i) {
@@ -369,7 +382,7 @@ impl Window {
             "Modified",
             false,
             1.0,
-            |_, a, b| a.mtime.cmp(&b.mtime),
+            |_, a, b| a.item.mtime.cmp(&b.item.mtime),
             |w, i| {
                 let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
                 let Ok(time) = glib::DateTime::from_unix_local(unix) else { return String::new() };
@@ -446,7 +459,7 @@ impl Window {
         title: &str,
         main: bool,
         xalign: f32,
-        compare: fn(&Self, &Item, &Item) -> Ordering,
+        compare: fn(&Self, &Row, &Row) -> Ordering,
         text: fn(&Self, &Item) -> String,
     ) {
         let factory = gtk::SignalListItemFactory::new();
@@ -860,7 +873,7 @@ impl Window {
 
     fn show(self: &Rc<Self>, dir: PathBuf) {
         let Some(archive) = self.archive.borrow().clone() else { return };
-        let rows: Vec<_> = archive.children(&dir).into_iter().map(glib::BoxedAnyObject::new).collect();
+        let rows: Vec<_> = archive.children(&dir).into_iter().map(|i| glib::BoxedAnyObject::new(Row::new(i))).collect();
         // Each item counts once, however many entries are below it.
         let mut found = BTreeSet::new();
         let mut counts = HashMap::new();
@@ -1119,7 +1132,7 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{glib, printable, relative_date};
+    use super::{glib, name_key, printable, relative_date};
 
     #[test]
     fn relative_dates() {
@@ -1139,6 +1152,15 @@ mod tests {
         ] {
             assert_eq!(relative_date(&date(time), &now).as_deref(), text, "{time}");
         }
+    }
+
+    #[test]
+    fn names_sort_as_in_nautilus() {
+        let sorted = ["file1", "file2", "file10", "file100", "zebra", ".file2", ".file10", "#1"];
+        let mut names = sorted;
+        names.sort();
+        names.sort_by_key(|n| name_key(n));
+        assert_eq!(names, sorted);
     }
 
     #[test]
