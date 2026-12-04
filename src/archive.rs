@@ -43,6 +43,8 @@ pub struct Entry {
     pub links: Arc<HashMap<OsString, OsString>>,
     /// Whether an extracted file may still be replaced or written again, as the archive has its contents repeatedly.
     pub rewritten: bool,
+    /// How many names the archive has below each folder: see `count_below`. Shared by its entries.
+    pub folders: Arc<HashMap<Vec<u8>, usize>>,
     pub item: Item,
 }
 
@@ -351,10 +353,12 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
                 encrypted: get("Encrypted") == Some("+"),
                 links: Arc::default(),
                 rewritten: false,
+                folders: Arc::default(),
                 name,
             })
         })
         .collect();
+    set_folders(&mut entries, &[]);
     if !links.is_empty() {
         let mut stored = HashMap::new();
         for e in &entries {
@@ -422,10 +426,16 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
                 encrypted: false,
                 links: Arc::default(),
                 rewritten: false,
+                folders: Arc::default(),
                 name,
             })
         })
         .collect();
+    // Not in `entries`, such as device nodes: selecting the rest must not extract them.
+    let known = [&b"type=dir"[..], b"type=link", b"type=file"];
+    let lines = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#"));
+    let others = lines.filter(|l| !l.split(|b| *b == b' ').any(|w| known.contains(&w)));
+    let others: Vec<OsString> = others.map(|l| unescape(l.split(|b| *b == b' ').next().unwrap_or_default())).collect();
     let mut names = HashMap::new();
     // An absolute name, not the target of a symlink.
     if out.stderr.windows(4).any(|w| w.ends_with(b" /") && !w.starts_with(b"->")) {
@@ -440,6 +450,7 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
             e.name = name;
         }
     }
+    set_folders(&mut entries, &others);
     let index: HashMap<PathBuf, usize> = entries.iter().enumerate().map(|(i, e)| (e.item.path.clone(), i)).collect();
     let find = |name: &[u8]| index.get(&clean(&unescape(name))).copied();
     // mtree lists a file once, also when the archive has several versions of it. A link can be to any of them, which only
@@ -569,20 +580,73 @@ impl Log {
 /// What bsdtar prints when it skips an entry with a damaged header. Version 3.8.9 still exits with 0 then.
 const SKIPPED: &[u8] = b"bsdtar: Retrying...\n";
 
+/// The folders `name` is in, outermost first: `` (the whole archive), `a` and `a/b` for `a/b/c`.
+fn folders(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let ends = (1..name.len()).filter(|i| name[*i] == b'/' && i + 1 < name.len());
+    std::iter::once(0).chain(ends).map(|i| &name[..i])
+}
+
+/// How many different `names` are below each folder.
+fn count_below<'a>(names: impl Iterator<Item = &'a OsString>) -> HashMap<&'a [u8], usize> {
+    let mut count = HashMap::new();
+    for name in names.collect::<HashSet<_>>() {
+        folders(name.as_bytes()).for_each(|f| *count.entry(f).or_insert(0) += 1);
+    }
+    count
+}
+
+/// Sets `folders` of all `entries` in an archive that also has the names `others`.
+fn set_folders(entries: &mut [Entry], others: &[OsString]) {
+    let listed = entries.iter().filter(|e| !e.item.path.as_os_str().is_empty()).map(|e| &e.name);
+    let count = count_below(listed.chain(others));
+    let count = Arc::new(count.into_iter().map(|(f, n)| (f.to_vec(), n)).collect::<HashMap<_, _>>());
+    entries.iter_mut().for_each(|e| e.folders = count.clone());
+}
+
 /// The arguments that make bsdtar (after `-T`) or 7zz select `names`, and the list file they refer to, to remove after.
-fn selection(tar: bool, names: &[&OsString]) -> Result<(Vec<OsString>, PathBuf), String> {
+/// `below` is `Entry::folders`. Both tools compare each file with the whole list, so this keeps it short.
+fn selection(
+    archive: &Path,
+    names: &[&OsString],
+    below: &HashMap<Vec<u8>, usize>,
+) -> Result<(Vec<OsString>, PathBuf), String> {
+    let tar = is_tar(archive);
     let mut list = Vec::new();
     let (mut args, mut args_size) = (Vec::new(), 0);
     let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
+    let selected = count_below(names.iter().copied());
+    // 7zz takes wildcards in all names or in none.
+    let wild = |name: &OsStr| name.as_bytes().iter().any(|b| b"*?".contains(b));
+    let patterns = tar || !wild(archive.as_os_str()) && !names.iter().any(|n| wild(n));
+    let whole = |folder: &&[u8]| {
+        // Without a list, bsdtar would give `dest` the permissions of `./`.
+        let usable = if folder.is_empty() { !tar || !below.contains_key(&b"."[..]) } else { patterns };
+        usable && below.get(*folder) == selected.get(folder)
+    };
+    let (mut items, mut contents) = (Vec::new(), HashSet::new());
     for name in names {
-        // bsdtar extracts everything below a listed name, and is slow with a long list.
-        if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
+        // Both extract everything below a listed name.
+        if Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
             continue;
         }
+        match folders(name.as_bytes()).find(whole) {
+            // The whole archive: no list.
+            Some(b"") => break,
+            Some(folder) => drop(contents.insert(folder)),
+            None => items.push((name.as_bytes(), &b""[..])),
+        }
+    }
+    // Not the folder itself, as it may not be selected: that would also set its permissions and time.
+    items.extend(contents.iter().map(|f| (*f, if tar { &b"/?*"[..] } else { b"/*" })));
+    if !tar && contents.is_empty() {
+        args.push("-spd".into());
+    }
+    for (name, pattern) in items {
         // 7zz also splits the list at `\r`.
-        if !tar && name.as_bytes().contains(&b'\r') {
+        if !tar && name.contains(&b'\r') {
             let mut arg = OsString::from("-i!");
-            arg.push(name);
+            arg.push(OsStr::from_bytes(name));
+            arg.push(OsStr::from_bytes(pattern));
             // The system limits the arguments to 2 MiB. `missing` finds what is left out.
             args_size += arg.len() + 9;
             if args_size < 1 << 20 {
@@ -594,12 +658,13 @@ fn selection(tar: bool, names: &[&OsString]) -> Result<(Vec<OsString>, PathBuf),
         if !tar {
             list.push(b'"');
         }
-        for b in name.as_bytes() {
+        for b in name {
             if tar && b"*?[]$\\".contains(b) {
                 list.push(b'\\');
             }
             list.push(*b);
         }
+        list.extend(pattern);
         list.extend(if tar { &b"\0"[..] } else { b"\"\n" });
     }
     let (list_file, _) = gtk::gio::File::new_tmp(Some("8zip-XXXXXX")).map_err(|e| e.to_string())?;
@@ -762,7 +827,7 @@ impl Job {
                     let _ = remove_tree(dest);
                 }
             } else if !is_tar(archive) {
-                *self.missing.lock().unwrap() = missing(entries, dest);
+                *self.missing.lock().unwrap() = missing(entries, dest, self.payload.is_some());
             }
             result
         });
@@ -782,9 +847,10 @@ impl Job {
             }
         }
         let all: Vec<&OsString> = entries.iter().map(|e| &e.name).collect();
+        let below = entries.first().map(|e| e.folders.clone()).unwrap_or_default();
         let log = self.log(entries);
         if targets.is_subset(&names) {
-            let result = self.run_tool(archive, &all, dest, password, None, log);
+            let result = self.run_tool(archive, (&all, &below), dest, password, None, log);
             return result.or_else(|e| self.create_refused(archive, entries, dest, password).ok_or(e));
         }
         if !is_tar(archive) {
@@ -793,7 +859,7 @@ impl Job {
             let selected: HashSet<PathBuf> = names.iter().map(|n| written(n)).collect();
             let extra = targets.difference(&names).copied().filter(|t| !selected.contains(&written(t)));
             let extra: Vec<&OsString> = extra.collect();
-            let extracted = self.run_tool(archive, &[&all[..], &extra].concat(), dest, password, None, log);
+            let extracted = self.run_tool(archive, (&[&all[..], &extra].concat(), &below), dest, password, None, log);
             let removed = remove_extra(&extra, &selected, dest).map_err(|e| e.to_string());
             return extracted.and(removed).and_then(|()| check_extracted(dest));
         }
@@ -803,13 +869,13 @@ impl Job {
         let path = dest.join(&dir);
         fs::create_dir(&path).map_err(|e| e.to_string())?;
         self.read_again.store(true, Relaxed);
-        let extracted = self.run_tool(archive, &Vec::from_iter(targets), &path, password, None, None);
+        let extracted = self.run_tool(archive, (&Vec::from_iter(targets), &below), &path, password, None, None);
         self.read_again.store(false, Relaxed);
         // The other files can still be intact.
         if !self.keep {
             extracted.clone()?;
         }
-        let linked = self.run_tool(archive, &all, dest, password, Some(&dir), log);
+        let linked = self.run_tool(archive, (&all, &below), dest, password, Some(&dir), log);
         let removed = remove_tree(&path).map_err(|e| e.to_string());
         extracted.and(linked).and(removed)
     }
@@ -827,18 +893,18 @@ impl Job {
         (!replaced).then_some(Log { payload, entries: paths, linked, left })
     }
 
-    /// Extracts `names` to `dest`. Hard links get their files from the directory `links` in `dest`, if given.
+    /// Extracts `names` to `dest`; `below` is `Entry::folders`. Hard links get their files from the directory `links` in `dest`, if given.
     fn run_tool(
         &self,
         archive: &Path,
-        names: &[&OsString],
+        (names, below): (&[&OsString], &HashMap<Vec<u8>, usize>),
         dest: &Path,
         password: &str,
         links: Option<&str>,
         log: Option<Log>,
     ) -> Result<(), String> {
         let tar = is_tar(archive);
-        let (args, list_path) = selection(tar, names)?;
+        let (args, list_path) = selection(archive, names, below)?;
         let mut cmd = if tar {
             let mut c = Command::new("bsdtar");
             c.args(["-xf", "-", "--null", "-C"])
@@ -862,7 +928,6 @@ impl Job {
                 .args([
                     "x",
                     "-y",
-                    "-spd",
                     "-bsp1",
                     if log.is_some() { "-bb1" } else { "-bso0" },
                     // Still reads the list as UTF-8 here, but unlike `-scsUTF-8` accepts other bytes.
@@ -1006,9 +1071,9 @@ impl Job {
     /// The targets of `links` one after another, if they have `total` bytes as listed.
     fn read_targets(&self, archive: &Path, links: &[&Entry], total: usize, password: &str) -> Option<Vec<u8>> {
         let names: Vec<&OsString> = links.iter().map(|e| &e.name).collect();
-        let (args, list_path) = selection(false, &names).ok()?;
+        let (args, list_path) = selection(archive, &names, &links.first()?.folders).ok()?;
         let mut cmd = Command::new("7zz");
-        cmd.args(["x", "-so", "-spd", "-bsp2", "-scsWIN", "-sccUTF-8"]).args(args).arg("--").arg(archive);
+        cmd.args(["x", "-so", "-bsp2", "-scsWIN", "-sccUTF-8"]).args(args).arg("--").arg(archive);
         let targets = self.read_output(&mut cmd, total, password);
         let _ = fs::remove_file(list_path);
         targets.filter(|t| t.len() == total)
@@ -1408,15 +1473,15 @@ fn has_files(dir: &Path) -> bool {
 
 /// The `entries` that were not extracted to `dest`. 7zz lists a newline in a name as `_`, and only some
 /// names with `\r` fit in its arguments, so only those can be missing.
-fn missing(entries: &[Entry], dest: &Path) -> Vec<PathBuf> {
+fn missing(entries: &[Entry], dest: &Path, dragged: bool) -> Vec<PathBuf> {
     let absent = |p: &&PathBuf| {
         let odd = p.as_os_str().as_bytes().iter().any(|b| b"_\r".contains(b))
             && !p.components().any(|c| c == Component::ParentDir);
         odd && fs::symlink_metadata(dest.join(p)).is_err()
     };
     let mut missing: Vec<PathBuf> = entries.iter().map(|e| &e.item.path).filter(absent).cloned().collect();
-    // They are extracted when their folder is selected.
-    let mut dirs = if missing.is_empty() { Vec::new() } else { vec![dest.to_owned()] };
+    // They are extracted when their folder is selected, but a drop target only finds them by their listed name.
+    let mut dirs = if missing.is_empty() || dragged { Vec::new() } else { vec![dest.to_owned()] };
     let mut found = HashSet::new();
     while let Some(dir) = dirs.pop() {
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -1723,9 +1788,18 @@ mod tests {
             let a = Archive::open(&path, "").unwrap();
             assert_eq!(a.entries.len(), 1, "{path:?}");
             let dest = tmp.join("out");
-            assert!(Job::default().extract(&a.path, &a.entries, &dest, "").is_err(), "{path:?}");
-            assert!(!dest.exists(), "{path:?}");
+            let job = Job::serving(Payload::new(dest.clone()));
+            job.extract(&a.path, &a.entries, &dest, "").unwrap();
+            assert_eq!(job.missing(), [a.entries[0].item.path.clone()], "a drop target can't find it");
+            fs::remove_dir_all(dest).unwrap();
         }
+        fs::write(tmp.join("new\nline"), "").unwrap();
+        let mut pack = Command::new("7zz");
+        pack.args(["a", "-bso0", "t.zip", "f", "new\nline"]).current_dir(&tmp);
+        assert!(pack.status().unwrap().success());
+        let (a, dest) = (Archive::open(&tmp.join("t.zip"), "").unwrap(), tmp.join("out"));
+        assert!(Job::default().extract(&a.path, &a.below(&["new_line".into()]), &dest, "").is_err());
+        assert!(!dest.exists());
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -1781,12 +1855,77 @@ mod tests {
         fs::remove_dir_all(tmp).unwrap();
     }
 
+    /// Selecting all of a folder, or of the archive, must be as fast as extracting everything, and no less exact.
+    #[test]
+    fn whole_folders() {
+        let tmp = std::env::temp_dir().join(format!("8zip-whole-{}", std::process::id()));
+        let src = tmp.join("src");
+        for name in ["d/a", "d/b/c", "x/d/a", "da", "e[1]/a", "e[1]/b", "e1/a", "q/w?", "q/v", "q/wx", "q2/w"] {
+            fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
+            fs::write(src.join(name), name).unwrap();
+        }
+        let mut locked = fs::metadata(src.join("d")).unwrap().permissions();
+        locked.set_mode(0o500);
+        fs::set_permissions(src.join("d"), locked).unwrap();
+        for (archive, tool, args) in [
+            ("t.7z", "7zz", &["a", "-bso0", "../t.7z", "."][..]),
+            // Without entries for folders.
+            (
+                "t.zip",
+                "7zz",
+                &[
+                    "a", "-bso0", "-r", "../t.zip", "d/a", "d/b/c", "x/d/a", "da", "e[1]/a", "e[1]/b", "e1/a", "q/w?",
+                    "q/v", "q2/w",
+                ],
+            ),
+            ("t.tar", "bsdtar", &["-cf", "../t.tar", "d", "x", "da", "e[1]", "e1", "q", "q2"]),
+            ("dot.tar", "bsdtar", &["-cf", "../dot.tar", "."]),
+        ] {
+            assert!(Command::new(tool).args(args).current_dir(&src).status().unwrap().success());
+            let a = Archive::open(&tmp.join(archive), "").unwrap();
+            let all: Vec<PathBuf> = a.children(Path::new("")).into_iter().map(|i| i.path).collect();
+            let inside = |dir: &str| a.children(Path::new(dir)).into_iter().map(|i| i.path).collect::<Vec<_>>();
+            let some = || vec!["d".into(), "e[1]".into()];
+            for (n, paths) in [all, inside("d"), inside("e[1]"), inside("q"), some()].into_iter().enumerate() {
+                let dest = tmp.join(format!("{archive}-{n}"));
+                let entries = a.below(&paths);
+                Job::default().extract(&a.path, &entries, &dest, "").unwrap();
+                let mut found = Vec::new();
+                let mut dirs = vec![dest.clone()];
+                while let Some(dir) = dirs.pop() {
+                    for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                        if e.file_type().unwrap().is_dir() {
+                            dirs.push(e.path());
+                        } else {
+                            found.push(e.path().strip_prefix(&dest).unwrap().to_owned());
+                        }
+                    }
+                }
+                found.sort();
+                let files = entries.iter().filter(|e| e.item.kind == Kind::File);
+                let mut expected: Vec<PathBuf> = files.map(|e| e.item.path.clone()).collect();
+                expected.sort();
+                assert_eq!(found, expected, "{archive} {n}");
+                if n == 1 {
+                    let mode = fs::metadata(dest.join("d")).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o700, 0o700, "{archive}: the folder itself was not selected");
+                }
+                remove_tree(&dest).unwrap();
+            }
+            let names: Vec<&OsString> = a.entries.iter().map(|e| &e.name).collect();
+            let (_, list) = selection(&a.path, &names, &a.entries[0].folders).unwrap();
+            assert!(fs::read(&list).unwrap().len() < 10, "{archive}");
+            fs::remove_file(list).unwrap();
+        }
+        remove_tree(&tmp).unwrap();
+    }
+
     #[test]
     fn names_with_newlines() {
         let tmp = std::env::temp_dir().join(format!("8zip-newline-{}", std::process::id()));
         let src = tmp.join("src");
         fs::create_dir_all(src.join("dir")).unwrap();
-        for name in ["ok_1", "new\nline", "dir/new\nline"] {
+        for name in ["ok_1", "new\nline", "dir/new\nline", "other"] {
             fs::write(src.join(name), name).unwrap();
         }
         for archive in ["t.zip", "t.7z"] {
@@ -1814,6 +1953,7 @@ mod tests {
         let src = tmp.join("src");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("ok"), "ok").unwrap();
+        fs::write(src.join("not selected"), "").unwrap();
         // Both kinds are too long together for arguments.
         for i in 0..10_000 {
             let name = format!("{i}{:-<220}", "");
@@ -1823,7 +1963,8 @@ mod tests {
         let mut pack = Command::new("7zz");
         pack.args(["a", "-bso0", "-mx0", "../t.zip", "."]).current_dir(&src);
         assert!(pack.status().unwrap().success());
-        let a = Archive::open(&tmp.join("t.zip"), "").unwrap();
+        let mut a = Archive::open(&tmp.join("t.zip"), "").unwrap();
+        a.entries.retain(|e| e.name != "not selected");
         let (job, dest) = (Job::default(), tmp.join("out"));
         job.extract(&a.path, &a.entries, &dest, "").unwrap();
         assert_eq!(fs::read_to_string(dest.join("ok")).unwrap(), "ok");
