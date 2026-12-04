@@ -1,6 +1,7 @@
 //! Listing and extraction through external tools: `bsdtar` for tar archives, `7zz` for everything else.
 use crate::lazyfs::{Item, Kind, Payload, remove_tree};
 use gtk::prelude::FileExt;
+use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -9,7 +10,7 @@ use std::{
     io::{self, BufRead, BufReader, ErrorKind, Read, Seek, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::PermissionsExt,
+        fs::{MetadataExt, PermissionsExt, symlink},
     },
     path::{Component, Path, PathBuf},
     process::{Child, ChildStdin, Command, Output, Stdio},
@@ -689,7 +690,11 @@ impl Job {
         *self.started.lock().unwrap() = Some(Instant::now());
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
         let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
-            let result = self.run(archive, entries, dest, password).and_then(|()| self.check_end(archive));
+            let mut result = self.run(archive, entries, dest, password).and_then(|()| self.check_end(archive));
+            if !is_tar(archive) {
+                // Also after a failure, as the intact files can be kept.
+                result = result.and(restore_links(dest).map_err(|e| e.to_string()));
+            }
             let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
             if let Err(e) = &result {
                 if let Some(payload) = &self.payload {
@@ -1088,7 +1093,8 @@ impl Job {
                     b'\x08' => text.clear(),
                     b'\n' => {
                         if let (Some(log), Some(name)) = (&log, text.strip_prefix(b"- ")) {
-                            if let Some(done) = current.take()
+                            // Symlinks wait for `restore_links`.
+                            if let Some(done) = current.take().filter(|i: &&Item| i.kind != Kind::Symlink)
                                 && errors.metadata().is_ok_and(|m| m.len() == 0)
                             {
                                 log.payload.complete(done);
@@ -1208,6 +1214,46 @@ fn unsupported(e: &io::Error) -> bool {
 fn check_extracted(dest: &Path) -> Result<(), String> {
     if fs::read_dir(dest).map_err(|e| e.to_string())?.next().is_none() {
         return Err("No files were extracted. Their names may contain unsupported characters.".into());
+    }
+    Ok(())
+}
+
+/// 7zz puts the path of `dest` before the target of each absolute symlink: removes it again. Keeps the times.
+fn restore_links(dest: &Path) -> io::Result<()> {
+    let set_times = |path: &Path, meta: &fs::Metadata| {
+        let time = |tv_sec, tv_nsec| Timespec { tv_sec, tv_nsec };
+        let times = Timestamps {
+            last_access: time(meta.atime(), meta.atime_nsec()),
+            last_modification: time(meta.mtime(), meta.mtime_nsec()),
+        };
+        // Not every file system can store them.
+        let _ = utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW);
+    };
+    // 7zz uses the real path.
+    let root = dest.canonicalize()?;
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        let dir_meta = dir.symlink_metadata()?;
+        let mut changed = false;
+        for entry in fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()? {
+            let (path, kind) = (entry.path(), entry.file_type()?);
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_symlink() {
+                let target = fs::read_link(&path)?;
+                let original = target.as_os_str().as_bytes().strip_prefix(root.as_os_str().as_bytes());
+                if let Some(original) = original.filter(|t| t.starts_with(b"/")) {
+                    let meta = path.symlink_metadata()?;
+                    fs::remove_file(&path)?;
+                    symlink(OsStr::from_bytes(original), &path)?;
+                    set_times(&path, &meta);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            set_times(&dir, &dir_meta);
+        }
     }
     Ok(())
 }
@@ -1356,6 +1402,37 @@ mod tests {
             let details = format!("Size = {size}\nPacked Size = {packed}\nMethod = LZMA2:18 CRC64\n\n");
             assert_eq!(default_name(&details, line), Some("disk.img"), "{line}");
         }
+    }
+
+    #[test]
+    fn absolute_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("8zip-symlinks-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("src/dir")).unwrap();
+        fs::create_dir(tmp.join("real")).unwrap();
+        symlink("real", tmp.join("alias")).unwrap();
+        fs::write(tmp.join("src/dir/file"), "file").unwrap();
+        let links = [("a", "/etc/hostname"), ("dir/b", "/tmp/ü/"), ("dir/c", "file")];
+        for (name, target) in links {
+            symlink(target, tmp.join("src").join(name)).unwrap();
+        }
+        let pack = "touch -hd 2001-01-01 a dir/b && touch -d 2001-01-01 dir && 7zz a -bso0 -snl ../t.7z . &&
+            7zz a -bso0 -snl ../t.zip . && bsdtar -cf ../t.cpio --format newc a dir && bsdtar -cf ../t.xar --format xar a dir";
+        assert!(Command::new("sh").arg("-c").arg(pack).current_dir(tmp.join("src")).status().unwrap().success());
+        for name in ["t.7z", "t.zip", "t.cpio", "t.xar"] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            for (entries, out) in [(&a.entries[..], "listed"), (&[], "all")] {
+                let dest = tmp.join("alias").join(format!("{name}-{out}"));
+                Job::default().extract(&a.path, entries, &dest, "").unwrap();
+                for (link, target) in links {
+                    assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name} {out}");
+                }
+                for path in ["a", "dir", "dir/b"] {
+                    let time = |dir: &Path| dir.join(path).symlink_metadata().unwrap().mtime();
+                    assert_eq!(time(&dest), time(&tmp.join("src")), "{name} {out} {path}");
+                }
+            }
+        }
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
