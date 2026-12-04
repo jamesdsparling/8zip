@@ -238,7 +238,7 @@ impl Window {
     fn new(shared: &Rc<Shared>) -> Rc<Self> {
         let items = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = gtk::MultiSelection::new(Some(items.clone()));
-        let view = gtk::ColumnView::builder().model(&selection).build();
+        let view = gtk::ColumnView::builder().model(&selection).enable_rubberband(true).build();
         let (open, up, extract) = (
             button("document-open-symbolic", "Open Archive"),
             button("go-up-symbolic", "Parent Folder"),
@@ -405,16 +405,17 @@ impl Window {
         factory.connect_setup(move |_, cell| {
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            if main {
-                row.append(&gtk::Image::new());
-            }
             let label =
-                gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
-            if !main {
+                gtk::Label::builder().xalign(0.0).hexpand(!main).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
+            if main {
+                // Only as wide as the icon and the name: a drag from the rest of the row selects.
+                row.set_halign(gtk::Align::Start);
+                row.append(&gtk::Image::new());
+                this.add_drag(&row, cell);
+            } else {
                 label.add_css_class("secondary");
             }
             row.append(&label);
-            this.add_drag(&row, cell);
             cell.set_child(Some(&row));
         });
         let this = self.clone();
@@ -452,8 +453,10 @@ impl Window {
         let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
         let dragged: Dragged = Rc::default();
         let (this, cell, d) = (self.clone(), cell.downgrade(), dragged.clone());
-        source.connect_prepare(move |_, _, _| {
+        source.connect_prepare(move |source, _, _| {
             let cell = cell.upgrade()?;
+            // Otherwise the list draws a selection rectangle during the drag.
+            source.set_state(gtk::EventSequenceState::Claimed);
             if !cell.is_selected() {
                 this.selection.select_item(cell.position(), true);
             }
