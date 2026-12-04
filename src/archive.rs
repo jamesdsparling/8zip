@@ -965,12 +965,22 @@ impl Job {
     /// now that all files are written. `None` if that fails for any.
     fn create_refused(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Option<()> {
         let errors = std::mem::take(&mut *self.errors.lock().unwrap());
+        let lines = errors.split(|b| *b == b'\n').filter(|l| !l.is_empty());
+        let refusals = lines.map(|l| REFUSED.iter().find_map(|r| l.strip_prefix(r.as_bytes())));
+        let refusals = refusals.collect::<Option<Vec<&[u8]>>>()?;
+        if refusals.is_empty() {
+            return None;
+        }
+        // Reading the targets can take as long as the extraction did, when the links are at the end of a solid archive.
+        self.permille.store(500, Relaxed);
+        // Everything was extracted, without a list.
+        let listed = if entries.is_empty() { Archive::open(archive, password).ok()?.entries } else { Vec::new() };
+        let entries = if entries.is_empty() { &listed } else { entries };
         let symlinks = entries.iter().filter(|e| e.item.kind == Kind::Symlink);
         let names: HashSet<&[u8]> = symlinks.map(|e| e.name.as_bytes()).collect();
         let mut refused = HashSet::new();
-        for line in errors.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            // Then the name and the target, which can both contain ` : `.
-            let text = REFUSED.iter().find_map(|r| line.strip_prefix(r.as_bytes()))?;
+        for text in refusals {
+            // The name and the target, which can both contain ` : `.
             let ends = (0..text.len()).filter(|i| text[*i..].starts_with(b" : "));
             let found: Vec<&[u8]> = ends.map(|i| &text[..i]).filter(|n| names.contains(n)).collect();
             let [name] = found[..] else { return None };
@@ -999,8 +1009,6 @@ impl Job {
         let (args, list_path) = selection(false, &names).ok()?;
         let mut cmd = Command::new("7zz");
         cmd.args(["x", "-so", "-spd", "-bsp2", "-scsWIN", "-sccUTF-8"]).args(args).arg("--").arg(archive);
-        // This can take as long as the extraction did, when the links are at the end of a solid archive.
-        self.permille.store(500, Relaxed);
         let targets = self.read_output(&mut cmd, total, password);
         let _ = fs::remove_file(list_path);
         targets.filter(|t| t.len() == total)
@@ -1573,11 +1581,12 @@ mod tests {
             let a = Archive::open(&tmp.join(name), "").unwrap();
             // For a drop target too, which gets no partial result.
             let payload = Payload::new(tmp.join(format!("{name}-dragged")));
-            for (job, dest) in [
-                (Job::default(), tmp.join(format!("{name}-out"))),
-                (Job::serving(payload.clone()), payload.data.clone()),
+            for (job, entries, dest) in [
+                (Job::default(), &a.entries[..], tmp.join(format!("{name}-out"))),
+                (Job::default(), &[], tmp.join(format!("{name}-all"))),
+                (Job::serving(payload.clone()), &a.entries, payload.data.clone()),
             ] {
-                assert_eq!(job.extract(&a.path, &a.entries, &dest, "secret"), Ok(()), "{name}");
+                assert_eq!(job.extract(&a.path, entries, &dest, "secret"), Ok(()), "{name}");
                 assert!(["a", "z"].iter().all(|f| fs::read_to_string(dest.join(f)).unwrap() == *f));
                 for (link, target) in links {
                     assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name} {link}");
