@@ -28,7 +28,7 @@ pub struct Entry {
     /// Name exactly as stored, used to select it for extraction.
     pub name: OsString,
     pub encrypted: bool,
-    /// All hard links in a tar archive, from `name` to the `name` each links to. Shared by its entries.
+    /// All hard links in the archive, from `name` to the `name` each links to. Shared by its entries.
     pub links: Arc<HashMap<OsString, OsString>>,
     /// Whether an extracted file may still be replaced or written again, as the archive has its contents repeatedly.
     pub rewritten: bool,
@@ -177,11 +177,16 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     let gzip = File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x1f, 0x8b];
     // 7zz gives files without a time the archive's.
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-    Ok(text
+    let encode = |name: &str| OsString::from_vec(name.chars().map(|c| c as u8).collect());
+    let mut links = HashMap::new();
+    let mut entries: Vec<Entry> = text
         .split("\n\n")
         .filter_map(|block| {
             let get = |key: &str| block.split('\n').find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
-            let name = OsString::from_vec(get("Path")?.chars().map(|c| c as u8).collect());
+            let name = encode(get("Path")?);
+            if let Some(target) = get("Hard Link").filter(|t| !t.is_empty()) {
+                links.insert(name.clone(), encode(target));
+            }
             let attrs = get("Attributes").unwrap_or("");
             let mode = attrs.split(' ').next_back().unwrap_or("");
             // Windows symlinks have no mode, and those to directories are listed as folders.
@@ -214,7 +219,14 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
                 name,
             })
         })
-        .collect())
+        .collect();
+    if !links.is_empty() {
+        let files: HashSet<&OsString> = entries.iter().filter(|e| e.item.kind == Kind::File).map(|e| &e.name).collect();
+        links.retain(|_, target| files.contains(target));
+        let links = Arc::new(links);
+        entries.iter_mut().for_each(|e| e.links = links.clone());
+    }
+    Ok(entries)
 }
 
 /// The name 7zz gives a file whose name the archive doesn't store. Only its table shows it, in the last column.
@@ -567,6 +579,13 @@ impl Job {
         if targets.is_subset(&names) {
             return self.run_tool(archive, &all, dest, password, None, log);
         }
+        if !is_tar(archive) {
+            // 7zz only links to files in `dest`: extract them too, and remove them after.
+            let extra: Vec<&OsString> = targets.difference(&names).copied().collect();
+            let extracted = self.run_tool(archive, &[&all[..], &extra].concat(), dest, password, None, log);
+            let removed = remove_extra(&extra, entries, dest).map_err(|e| e.to_string());
+            return extracted.and(removed).and_then(|()| check_extracted(dest));
+        }
         // Not all are selected: extract them to a directory of their own first, and link to them there.
         let taken = |dir: &String| entries.iter().any(|e| e.item.path.starts_with(dir));
         let dir = (0..).map(|n| format!(".links{n}")).find(|d| !taken(d)).unwrap();
@@ -688,11 +707,7 @@ impl Job {
         let result = written.and_then(|()| self.supervise(&mut cmd, archive, password, log));
         let _ = fs::remove_file(list_path);
         result?;
-        // 7zz succeeds when no name matches. It lists names with a newline differently.
-        if !names.is_empty() && fs::read_dir(dest).map_err(|e| e.to_string())?.next().is_none() {
-            return Err("No files were extracted. Their names may contain unsupported characters.".into());
-        }
-        Ok(())
+        if names.is_empty() { Ok(()) } else { check_extracted(dest) }
     }
 
     fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, mut log: Option<Log>) -> Result<(), String> {
@@ -1028,6 +1043,38 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 /// Whether `rename_new` failed because the file system has no such rename.
 fn unsupported(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+}
+
+/// 7zz succeeds when no name matches. It lists names with a newline differently.
+fn check_extracted(dest: &Path) -> Result<(), String> {
+    if fs::read_dir(dest).map_err(|e| e.to_string())?.next().is_none() {
+        return Err("No files were extracted. Their names may contain unsupported characters.".into());
+    }
+    Ok(())
+}
+
+/// Removes the files `names`, and the directories only they needed, from `dest`, which has `entries` too.
+fn remove_extra(names: &[&OsString], entries: &[Entry], dest: &Path) -> io::Result<()> {
+    let selected: HashSet<&Path> = entries.iter().map(|e| e.item.path.as_path()).collect();
+    let root = dest.canonicalize()?;
+    for path in names.iter().map(|n| clean(n)).filter(|p| !selected.contains(p.as_path())) {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        // Never through an extracted symlink, which can lead out of `dest`.
+        if !dest.join(parent).canonicalize().is_ok_and(|p| p == root.join(parent)) {
+            continue;
+        }
+        match fs::remove_file(root.join(&path)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        for dir in path.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty() && !selected.contains(d)) {
+            // Fails when it has other files.
+            if fs::remove_dir(root.join(dir)).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether there is anything but directories in `dir`.
@@ -2006,6 +2053,34 @@ mod tests {
         Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
         for e in &a.entries {
             assert_eq!(fs::read_to_string(dest.join(&e.item.path)).unwrap(), "Hello, world!");
+        }
+        // The hard link alone.
+        let dest = tmp.join("link");
+        Job::default().extract(&a.path, &a.entries[1..2], &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join(&a.entries[1].item.path)).unwrap(), "Hello, world!");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+
+        // Made by hand: `d/e/a`, `d/b`, and the hard links `link` and `d/link` to `d/e/a`.
+        let a = open(
+            "dirs.rar",
+            "526172211a070100c51a3332030100009afae370140202050405a4830286a61036000105642f652f6168656c6c6f7e2cc0c61202 \
+             02050405a48302203558d9000103642f626f746865724700568f1e02030a000400a48302000000000001046c696e6b0905040005 \
+             642f652f615f24bebd2002030a000400a4830200000000000106642f6c696e6b0905040005642f652f6119b23a3503050000",
+        );
+        for (n, (selection, files)) in
+            [(&["link"][..], &["link"][..]), (&["d/link"], &["d", "d/link"]), (&["link", "d/b"], &["d", "d/b", "link"])]
+                .into_iter()
+                .enumerate()
+        {
+            let dest = tmp.join(format!("dirs{n}"));
+            let selection: Vec<PathBuf> = selection.iter().map(PathBuf::from).collect();
+            Job::default().extract(&a.path, &a.below(&selection), &dest, "").unwrap();
+            let found = Command::new("find").arg(&dest).args(["-mindepth", "1", "-printf", "%P\n"]).output().unwrap();
+            let mut found: Vec<_> = std::str::from_utf8(&found.stdout).unwrap().lines().collect();
+            found.sort();
+            assert_eq!(found, files);
+            let link = dest.join(&selection[0]);
+            assert_eq!(fs::read_to_string(link).unwrap(), "hello");
         }
         fs::remove_dir_all(tmp).unwrap();
     }
