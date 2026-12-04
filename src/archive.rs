@@ -240,12 +240,20 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
         .collect();
     let index: HashMap<PathBuf, usize> = entries.iter().enumerate().map(|(i, e)| (e.item.path.clone(), i)).collect();
     let find = |name: &[u8]| index.get(&clean(&unescape(name))).copied();
+    // mtree lists a file once, also when the archive has several versions of it. A link can be to any of them, which only
+    // bsdtar can tell, so then the size is unknown and the link can't be extracted without its target.
+    let listed = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#"));
+    let listed = listed.filter(|l| !l.split(|b| *b == b' ').any(|w| w == b"type=dir")).count();
+    let stored = out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a ") && !l.starts_with(b"a d")).count();
+    let repeated = stored != listed;
     let (mut links, mut all_found) = (HashMap::new(), true);
     for line in out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a h")) {
         if let Some((link, target)) = hard_link(line, find) {
             let Entry { name, item: Item { kind, size, .. }, .. } = entries[target].clone();
-            links.insert(entries[link].name.clone(), name);
-            (entries[link].item.kind, entries[link].item.size) = (kind, size);
+            if !repeated {
+                links.insert(entries[link].name.clone(), name);
+            }
+            (entries[link].item.kind, entries[link].item.size) = (kind, size.filter(|_| !repeated));
         } else {
             all_found = false;
         }
@@ -926,6 +934,19 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 2, "only the selection is left");
         assert!(job.fraction() > 0.9);
+
+        // `new` replaces the file that `old` links to.
+        fs::write(src.join("new"), "version 1").unwrap();
+        fs::hard_link(src.join("new"), src.join("old")).unwrap();
+        let sh = "bsdtar -cf ../twice.tar new old && rm new && echo 2 > new && bsdtar -rf ../twice.tar new";
+        assert!(Command::new("sh").args(["-c", sh]).current_dir(&src).status().unwrap().success());
+        let a = Archive::open(&tmp.join("twice.tar"), "").unwrap();
+        assert_eq!(a.below(&["old".into()])[0].item.size, None);
+        let dest = tmp.join("twice");
+        Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("old")).unwrap(), "version 1");
+        let alone = Job::default().extract(&a.path, &a.below(&["old".into()]), &tmp.join("alone"), "");
+        assert!(alone.is_err(), "must not get the new version");
 
         // `c` links to `b`, which links to `a`.
         fs::write(src.join("a"), "chain").unwrap();
