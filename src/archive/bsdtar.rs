@@ -85,19 +85,32 @@ fn xz_threads(path: &Path) -> u64 {
     ((150 << 20) / size.max(1)).clamp(1, 6)
 }
 
+/// An entry in an mtree listing: `name key=value key=value`.
+struct Line<'a>(&'a [u8]);
+
+impl<'a> Line<'a> {
+    fn name(&self) -> OsString {
+        unescape(self.0.split(|b| *b == b' ').next().unwrap_or_default())
+    }
+
+    /// The value of `key`, which includes the `=`.
+    fn get(&self, key: &str) -> Option<&'a str> {
+        let value = self.0.split(|b| *b == b' ').skip(1).find_map(|w| w.strip_prefix(key.as_bytes()))?;
+        std::str::from_utf8(value).ok()
+    }
+}
+
+fn mtree(listing: &[u8]) -> impl Iterator<Item = Line<'_>> {
+    listing.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")).map(Line)
+}
+
 pub(super) fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
     // mtree does not tell hard links from empty files, `-vv` lists them on stderr. With `-P` also the leading `/` of
     // absolute names, which mtree drops.
     let out = job.read_tar(Command::new("bsdtar").args(["-cPvvf", "-", "--format=mtree", "@-"]), path)?;
-    let mut entries: Vec<Entry> = out
-        .stdout
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
+    let mut entries: Vec<Entry> = mtree(&out.stdout)
         .filter_map(|line| {
-            let mut words = line.split(|b| *b == b' ');
-            let name = unescape(words.next()?);
-            let words: Vec<_> = words.map(String::from_utf8_lossy).collect();
-            let get = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
+            let (name, get) = (line.name(), |key| line.get(key));
             let kind = match get("type=")? {
                 "dir" => Kind::Dir,
                 "link" => Kind::Symlink,
@@ -123,10 +136,8 @@ pub(super) fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
         })
         .collect();
     // Not in `entries`, such as device nodes: selecting the rest must not extract them.
-    let known = [&b"type=dir"[..], b"type=link", b"type=file"];
-    let lines = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#"));
-    let others = lines.filter(|l| !l.split(|b| *b == b' ').any(|w| known.contains(&w)));
-    let others: Vec<OsString> = others.map(|l| unescape(l.split(|b| *b == b' ').next().unwrap_or_default())).collect();
+    let others = mtree(&out.stdout).filter(|l| !matches!(l.get("type="), Some("dir" | "link" | "file")));
+    let others: Vec<OsString> = others.map(|l| l.name()).collect();
     let mut names = HashMap::new();
     // An absolute name, not the target of a symlink.
     if out.stderr.windows(4).any(|w| w.ends_with(b" /") && !w.starts_with(b"->")) {
@@ -147,8 +158,7 @@ pub(super) fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
     let find = |name: &[u8]| index.get(&clean(&unescape(name))).copied();
     // mtree lists a file once, also when the archive has several versions of it. A link can be to any of them, which only
     // bsdtar can tell, so then the size is unknown and the link can't be extracted without its target.
-    let listed = out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#"));
-    let listed = listed.filter(|l| !l.split(|b| *b == b' ').any(|w| w == b"type=dir")).count();
+    let listed = mtree(&out.stdout).filter(|l| l.get("type=") != Some("dir")).count();
     let stored = || out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a ") && !l.starts_with(b"a d"));
     let (mut seen, mut unsure) = (HashSet::new(), HashSet::new());
     let repeated = stored().count() != listed;
@@ -310,11 +320,9 @@ impl Job {
             return false;
         };
         let (mut devices, mut others) = (HashSet::new(), false);
-        for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")) {
-            let mut words = line.split(|b| *b == b' ');
-            let name = words.next().unwrap_or_default();
-            if words.any(|w| w == b"type=char" || w == b"type=block") {
-                devices.insert(clean(&unescape(name)));
+        for line in mtree(&out.stdout) {
+            if matches!(line.get("type="), Some("char" | "block")) {
+                devices.insert(clean(&line.name()));
             } else {
                 others = true;
             }
