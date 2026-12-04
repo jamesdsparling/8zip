@@ -23,6 +23,10 @@ use std::{
 /// The error when a password is missing or wrong. A damaged encrypted archive can look the same.
 pub const WRONG_PASSWORD: &str = "Wrong password";
 
+/// What 7zz reports for a file with a wrong password or damage, before its name.
+const MAYBE_WRONG: &str = " in encrypted file. Wrong password? : ";
+const CANNOT_OPEN: &str = "Cannot open encrypted archive. Wrong password?";
+
 const LATER_PART: &str = "This is a later part of a split archive. All parts must be in the same folder";
 
 #[derive(Clone, Debug)]
@@ -159,8 +163,8 @@ fn error_text(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     let wrong_password = |l: &str| {
         l.starts_with("ERROR: Wrong password : ")
-            || l.starts_with("ERROR: ") && l.contains(" in encrypted file. Wrong password? : ")
-            || l.ends_with("Cannot open encrypted archive. Wrong password?")
+            || l.starts_with("ERROR: ") && l.contains(MAYBE_WRONG)
+            || l.ends_with(CANNOT_OPEN)
     };
     if text.lines().any(wrong_password) {
         return WRONG_PASSWORD.into();
@@ -169,6 +173,33 @@ fn error_text(stderr: &[u8]) -> String {
     let lines: Vec<&str> =
         text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("a ")).take(5).collect();
     if lines.is_empty() { "The archive tool failed".into() } else { lines.join("\n") }
+}
+
+/// Whether 7zz extracted an encrypted file of `archive` to `dest` intact, or listed encrypted names, so that the password
+/// is right and `errors` are from damage.
+fn is_right_password(archive: &Path, dest: &Path, errors: &str) -> bool {
+    // The password itself failed its check. Files in a zip can have different ones.
+    if errors.lines().any(|l| l.starts_with("ERROR: Wrong password : ") || l.ends_with(CANNOT_OPEN)) {
+        return false;
+    }
+    let failed: HashSet<&str> = errors.lines().filter_map(|l| Some(l.split_once(MAYBE_WRONG)?.1)).collect();
+    if failed.is_empty() {
+        return false;
+    }
+    let entries = match list_7z(&mut archive.to_path_buf(), "") {
+        Ok(entries) => entries,
+        Err(e) => return e == WRONG_PASSWORD,
+    };
+    entries.iter().any(|e| {
+        // 7zz changes other names in its errors.
+        let name = e.name.to_str().filter(|n| !n.contains(char::is_control));
+        e.encrypted
+            && has_contents(&e.item)
+            && !e.links.contains_key(&e.name)
+            && name.is_some_and(|n| !failed.contains(n))
+            && fs::symlink_metadata(dest.join(written(&e.name)))
+                .is_ok_and(|m| m.is_file() && Some(m.len()) == e.item.size)
+    })
 }
 
 /// Whether `listing`, the `-slt` listing of an archive, is that of a RAR volume after the first.
@@ -863,6 +894,12 @@ impl Job {
             return Ok(());
         }
         let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
+        if !tar && let Some(dest) = cmd.get_current_dir() {
+            let text = String::from_utf8_lossy(&errors);
+            if is_right_password(archive, dest, &text) {
+                return Err(error_text(text.replace(MAYBE_WRONG, " : ").as_bytes()));
+            }
+        }
         Err(error_text(&errors))
     }
 
@@ -1590,6 +1627,8 @@ mod tests {
         };
         run("7zz", &["a", "-mx0", "t.zip", "d/a", "d/b", "d/c"]);
         run("7zz", &["a", "-mx0", "-psecret", "e.zip", "d/a", "d/b", "d/c"]);
+        run("7zz", &["a", "-mx0", "-ms=off", "-psecret", "e.7z", "d/a", "d/b", "d/c"]);
+        run("7zz", &["a", "-mx0", "-mhe=on", "-psecret", "names.7z", "d/b"]);
         run("bsdtar", &["-cf", "t.tar", "d/a", "d/link", "d/b", "d/c"]);
         run("bsdtar", &["-czf", "t.tar.gz", "--options", "compression-level=0", "d/a", "d/link", "d/b", "d/c"]);
         let extract = |name: &str, selected: &[PathBuf], job: Job, password: &str| {
@@ -1597,7 +1636,10 @@ mod tests {
             let mut contents = fs::read(&a.path).unwrap();
             if name.ends_with("tar") {
                 contents.truncate(contents.windows(9).position(|w| w == b"bbbbbbbbb").unwrap() + 100);
-            } else if name != "e.zip" {
+            } else if name.starts_with('e') {
+                let middle = contents.len() / 2;
+                contents[middle] ^= 1;
+            } else {
                 let at = contents.windows(9).position(|w| w == b"bbbbbbbbb").unwrap();
                 contents[at + 100] ^= 1;
             }
@@ -1617,7 +1659,17 @@ mod tests {
         // The file it links to is extracted separately.
         assert_eq!(extract("t.tar.gz", &["d/link".into()], Job::keeping(), ""), [false, true, false]);
         assert_eq!(extract("t.zip", &[], Job::default(), ""), [false; 3]);
-        assert_eq!(extract("e.zip", &[], Job::keeping(), "wrong"), [false; 3]);
+        for name in ["e.zip", "e.7z"] {
+            assert_eq!(extract(name, &[], Job::keeping(), "wrong"), [false; 3]);
+            assert_eq!(extract(name, &[], Job::keeping(), "secret"), [true, false, true], "{name}");
+        }
+        // Reading the names proves the password, even when no file is intact.
+        let names = Archive::open(&tmp.join("names.7z"), "secret").unwrap();
+        let mut contents = fs::read(&names.path).unwrap();
+        contents[1000] ^= 1;
+        fs::write(&names.path, contents).unwrap();
+        let error = Job::default().extract(&names.path, &names.entries, &tmp.join("out"), "secret").unwrap_err();
+        assert_eq!(error, "ERROR: CRC Failed : d/b");
         // What already exists isn't part of the extraction.
         let a = Archive::open(&tmp.join("t.zip"), "").unwrap();
         let job = Job::keeping();
