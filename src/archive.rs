@@ -1337,6 +1337,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_archive() {
+        let tmp = std::env::temp_dir().join(format!("8zip-empty-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        // Only the record that ends a zip.
+        fs::write(tmp.join("t.zip"), [&b"PK\x05\x06"[..], &[0; 18]].concat()).unwrap();
+        fs::write(tmp.join("t.tar"), [0; 1024]).unwrap();
+        for name in ["t.zip", "t.tar"] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            assert!(a.entries.is_empty(), "{name}");
+            let dest = tmp.join("out").join(name);
+            assert_eq!(Job::default().extract(&a.path, &a.entries, &dest, ""), Ok(()), "{name}");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "{name}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn odd_names() {
         let tmp = std::env::temp_dir().join(format!("8zip-odd-{}", std::process::id()));
         let src = tmp.join("src");
