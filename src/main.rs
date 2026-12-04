@@ -119,11 +119,16 @@ impl Shared {
 struct Window {
     shared: Rc<Shared>,
     window: adw::ApplicationWindow,
-    title: adw::WindowTitle,
+    /// Shows the title without an archive, else the path bar or the entry that edits the path.
+    header: gtk::Stack,
+    /// The buttons of the path bar.
+    path: gtk::Box,
+    entry: gtk::Entry,
     toasts: adw::ToastOverlay,
     stack: gtk::Stack,
     items: gio::ListStore,
     selection: gtk::MultiSelection,
+    view: gtk::ColumnView,
     jobs: gtk::Box,
     up: gtk::Button,
     extract: gtk::Button,
@@ -141,6 +146,94 @@ fn button(icon: &str, tooltip: &str) -> gtk::Button {
     gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).build()
 }
 
+fn item_at(archive: &Archive, path: &Path) -> Option<Item> {
+    archive.children(path.parent()?).into_iter().find(|i| i.path == path)
+}
+
+fn exists(archive: &Archive, path: &Path) -> bool {
+    path.as_os_str().is_empty() || item_at(archive, path).is_some()
+}
+
+/// An empty path bar built like the one in Nautilus, and the box for its buttons.
+fn path_bar() -> (gtk::Box, gtk::Box) {
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hexpand(true)
+        .child(&buttons)
+        .build();
+    // Keeps the current folder in view.
+    let (b, s) = (buttons.downgrade(), scrolled.downgrade());
+    scrolled.hadjustment().connect_changed(move |_| {
+        let (Some(buttons), Some(scrolled)) = (b.upgrade(), s.upgrade()) else { return };
+        if let (Some(last), Some(view)) = (buttons.last_child(), scrolled.child().and_downcast::<gtk::Viewport>()) {
+            view.scroll_to(&last, None);
+        }
+    });
+    let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    let position = scrolled.hadjustment();
+    wheel.connect_scroll(move |_, _, dy| {
+        position.set_value(position.value() + dy * position.step_increment());
+        glib::Propagation::Stop
+    });
+    scrolled.add_controller(wheel);
+    let menu = gio::Menu::new();
+    menu.append(Some("_Copy Location"), Some("win.copy-location"));
+    menu.append(Some("Select _All"), Some("win.select-all"));
+    let menu = gtk::MenuButton::builder()
+        .child(&gtk::Image::from_icon_name("view-more-symbolic"))
+        .tooltip_text("Current Folder Menu")
+        .css_classes(["flat"])
+        .menu_model(&menu)
+        .build();
+    let bar = gtk::Box::builder().css_classes(["linked", "path-bar"]).build();
+    bar.append(&scrolled);
+    bar.append(&menu);
+    (bar, buttons)
+}
+
+/// A button of the path bar, and the widget that holds it. `root` is the name and icon of a folder the bar starts at.
+fn path_button(name: &str, root: Option<(glib::GString, gio::Icon)>, current: bool) -> (gtk::Button, gtk::Box) {
+    let part = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let name = root.as_ref().map_or(name, |r| &r.0);
+    let bold = gtk::pango::AttrList::new();
+    bold.insert(gtk::pango::AttrInt::new_weight(gtk::pango::Weight::Bold));
+    let label = gtk::Label::builder().label(name).single_line_mode(true).attributes(&bold).build();
+    // Long names can shrink, but not to a single ellipsis.
+    let min_chars = if current { 28 } else { 7 };
+    if name.chars().count() > min_chars * 3 / 2 {
+        label.set_width_chars(min_chars as i32);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    }
+    if let Some((_, icon)) = &root {
+        content.append(&gtk::Image::from_gicon(icon));
+    } else {
+        part.append(&gtk::Label::builder().label("/").css_classes(["dimmed"]).build());
+    }
+    content.append(&label);
+    let button = gtk::Button::builder()
+        .child(&content)
+        .tooltip_text(name)
+        .focus_on_click(false)
+        .css_classes(["path-button"])
+        .build();
+    if current {
+        // Fills the rest of the bar, so that clicking blank space edits the path.
+        button.add_css_class("current");
+        button.set_hexpand(true);
+        label.set_halign(gtk::Align::Start);
+        button.set_action_name(Some("win.edit-location"));
+    } else {
+        content.observe_children().into_iter().flatten().for_each(|w| {
+            w.downcast_ref::<gtk::Widget>().unwrap().add_css_class("dimmed");
+        });
+    }
+    part.append(&button);
+    (button, part)
+}
+
 impl Window {
     fn new(shared: &Rc<Shared>) -> Rc<Self> {
         let items = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -152,7 +245,26 @@ impl Window {
             gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
         );
         up.set_sensitive(false);
-        let title = adw::WindowTitle::new("8zip", "");
+        let title = gtk::Stack::builder()
+            .valign(gtk::Align::Center)
+            .hhomogeneous(false)
+            .transition_type(gtk::StackTransitionType::Crossfade)
+            .build();
+        title.add_named(&adw::WindowTitle::new("8zip", ""), Some("title"));
+        let (bar, path) = path_bar();
+        title.add_named(&bar, Some("path"));
+        let entry = gtk::Entry::builder()
+            .max_width_chars(88)
+            .hexpand(true)
+            .input_purpose(gtk::InputPurpose::Url)
+            .input_hints(gtk::InputHints::NO_SPELLCHECK | gtk::InputHints::NO_EMOJI)
+            .build();
+        let cancel = button("window-close-symbolic", "Cancel");
+        cancel.set_focus_on_click(false);
+        let editor = gtk::Box::builder().css_classes(["linked"]).build();
+        editor.append(&entry);
+        editor.append(&cancel);
+        title.add_named(&editor, Some("entry"));
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&open);
         header.pack_start(&up);
@@ -194,11 +306,14 @@ impl Window {
         let this = Rc::new(Self {
             shared: shared.clone(),
             window,
-            title,
+            header: title,
+            path,
+            entry,
             toasts,
             stack,
             items,
             selection,
+            view: view.clone(),
             jobs,
             up,
             extract,
@@ -244,6 +359,7 @@ impl Window {
             }
             _ => {}
         });
+        this.connect_path(&cancel);
         let w = this.clone();
         this.up.connect_clicked(move |_| {
             let parent = w.dir.borrow().parent().map(Path::to_path_buf);
@@ -254,7 +370,7 @@ impl Window {
             let w = w.clone();
             glib::spawn_future_local(async move {
                 if let Ok(file) = gtk::FileDialog::new().open_future(Some(&w.window)).await {
-                    w.open(file, false);
+                    w.open(file, PathBuf::new(), false);
                 }
             });
         });
@@ -454,8 +570,162 @@ impl Window {
         }
     }
 
-    /// Opens an archive. With `extract_here`, also extracts it next to itself and then closes the window.
-    fn open(self: &Rc<Self>, file: gio::File, extract_here: bool) {
+    /// Connects the path bar and its entry. `cancel` closes the entry.
+    fn connect_path(self: &Rc<Self>, cancel: &gtk::Button) {
+        let action = |name: &str, run: fn(&Rc<Self>)| {
+            let action = gio::SimpleAction::new(name, None);
+            let w = self.clone();
+            action.connect_activate(move |_, _| run(&w));
+            self.window.add_action(&action);
+        };
+        action("edit-location", |w| {
+            let path = w.location().unwrap_or_else(glib::home_dir);
+            w.entry.set_text(&path.to_string_lossy());
+            w.header.set_visible_child_name("entry");
+            w.entry.grab_focus();
+        });
+        action("copy-location", |w| {
+            if let Some(path) = w.location() {
+                w.window.clipboard().set_text(&path.to_string_lossy());
+            }
+        });
+        action("select-all", |w| _ = w.selection.select_all());
+        let w = self.clone();
+        let update = move |entry: &gtk::Entry| {
+            let same = w.location().is_some_and(|p| p.to_string_lossy() == entry.text().as_str());
+            let (icon, tooltip) =
+                if same { ("edit-clear-symbolic", "Clear Entry") } else { ("go-next-symbolic", "Go to Location") };
+            entry.set_secondary_icon_name(Some(icon));
+            entry.set_secondary_icon_tooltip_text(Some(tooltip));
+        };
+        update(&self.entry);
+        self.entry.connect_changed(update);
+        self.entry.connect_icon_release(|entry, _| {
+            if entry.secondary_icon_name().as_deref() == Some("edit-clear-symbolic") {
+                entry.set_text("");
+            } else {
+                entry.emit_activate();
+            }
+        });
+        let w = self.clone();
+        self.entry.connect_activate(move |entry| {
+            let text = entry.text();
+            w.close_entry();
+            let text = text.trim();
+            if text.is_empty() {
+                return;
+            }
+            let text = match text.strip_prefix('~') {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => glib::home_dir().display().to_string() + rest,
+                _ => text.into(),
+            };
+            let base = w.location().unwrap_or_else(glib::home_dir);
+            match gio::File::for_commandline_arg_and_cwd(&text, base).path() {
+                Some(path) => _ = glib::spawn_future_local(w.clone().go(path)),
+                None => w.toast("Only local archives can be opened"),
+            }
+        });
+        let w = self.clone();
+        cancel.connect_clicked(move |_| w.close_entry());
+        let w = self.clone();
+        let escape = gtk::CallbackAction::new(move |_, _| {
+            w.close_entry();
+            glib::Propagation::Stop
+        });
+        let keys = gtk::ShortcutController::new();
+        let trigger = gtk::KeyvalTrigger::new(gdk::Key::Escape, gdk::ModifierType::empty());
+        keys.add_shortcut(gtk::Shortcut::new(Some(trigger), Some(escape)));
+        self.entry.add_controller(keys);
+    }
+
+    fn close_entry(&self) {
+        self.header.set_visible_child_name(if self.archive.borrow().is_some() { "path" } else { "title" });
+        self.view.grab_focus();
+    }
+
+    /// The path of the archive followed by the folder shown in it.
+    fn location(&self) -> Option<PathBuf> {
+        Some(self.archive.borrow().as_ref()?.path.components().chain(self.dir.borrow().components()).collect())
+    }
+
+    /// Goes to a path in this archive or another one. A folder on disk opens in the file manager.
+    async fn go(self: Rc<Self>, path: PathBuf) {
+        let missing = || self.toast(&format!("“{}” does not exist", path.display()));
+        let archive = self.archive.borrow().clone();
+        if let Some(archive) = archive
+            && let Ok(inside) = path.strip_prefix(&archive.path)
+        {
+            return if exists(&archive, inside) { self.reveal(inside) } else { missing() };
+        }
+        if path.is_dir() {
+            let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
+            if let Err(e) = launcher.launch_future(Some(&self.window)).await
+                && !e.matches(gtk::DialogError::Dismissed)
+            {
+                self.toast(e.message());
+            }
+            return;
+        }
+        match path.ancestors().find(|p| p.is_file()) {
+            Some(file) => {
+                let inside = path.strip_prefix(file).unwrap_or(Path::new("")).to_path_buf();
+                self.open(gio::File::for_path(file), inside, false);
+            }
+            None => missing(),
+        }
+    }
+
+    /// Shows the folder at `path` in the archive. A file is selected in its folder instead.
+    fn reveal(self: &Rc<Self>, path: &Path) {
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let Some(parent) = path.parent().filter(|_| item_at(&archive, path).is_some_and(|i| i.kind != Kind::Dir))
+        else {
+            return self.show(path.into());
+        };
+        self.show(parent.into());
+        let position = (0..self.items.n_items()).find(|n| item_of(self.items.item(*n)).is_some_and(|i| i.path == path));
+        if let Some(n) = position {
+            self.view.scroll_to(n, None, gtk::ListScrollFlags::SELECT | gtk::ListScrollFlags::FOCUS, None);
+        }
+    }
+
+    /// Fills the path bar. It starts at the home folder, the mounted volume or the root, as in Nautilus.
+    fn show_path(self: &Rc<Self>) {
+        let Some(location) = self.location() else { return };
+        while let Some(child) = self.path.first_child() {
+            self.path.remove(&child);
+        }
+        let mounts = gio::VolumeMonitor::get().mounts();
+        for path in location.ancestors() {
+            let mount = || mounts.iter().find(|m| m.root().path().as_deref() == Some(path));
+            let root = if path == Path::new("/") {
+                let name = glib::os_info("NAME").unwrap_or_else(|| "Operating System".into());
+                Some((name, gio::ThemedIcon::new("drive-harddisk-symbolic").upcast()))
+            } else if path == glib::home_dir() {
+                Some(("Home".into(), gio::ThemedIcon::new("user-home-symbolic").upcast()))
+            } else {
+                mount().map(|m| (m.name(), m.symbolic_icon()))
+            };
+            let is_root = root.is_some();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let (button, part) = path_button(&name, root, path == location);
+            if path != location {
+                let (w, path) = (self.clone(), path.to_path_buf());
+                button.connect_clicked(move |_| _ = glib::spawn_future_local(w.clone().go(path.clone())));
+            }
+            self.path.prepend(&part);
+            if is_root {
+                break;
+            }
+        }
+        // As wide as the entry, unlike the centred title.
+        self.header.set_hhomogeneous(true);
+        self.header.set_visible_child_name("path");
+    }
+
+    /// Opens an archive at the path `inside` it. With `extract_here`, also extracts it next to itself and then closes the
+    /// window.
+    fn open(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: bool) {
         let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
         self.stack.set_visible_child_name("loading");
         let this = self.clone();
@@ -474,12 +744,15 @@ impl Window {
                     None => break Err(None),
                 }
             };
+            let opened = opened.and_then(|a| {
+                let missing = || Some(format!("“{}” does not exist", path.join(&inside).display()));
+                if exists(&a, &inside) { Ok(a) } else { Err(missing()) }
+            });
             match opened {
                 Ok(archive) => {
-                    this.title.set_title(&archive.path.file_name().unwrap_or_default().to_string_lossy());
                     this.extract.set_sensitive(true);
                     *this.archive.borrow_mut() = Some(Rc::new(archive));
-                    this.show(PathBuf::new());
+                    this.reveal(&inside);
                     if extract_here && this.extract_to(path.parent().unwrap_or(Path::new("/"))).await {
                         this.window.close();
                     }
@@ -494,7 +767,7 @@ impl Window {
         });
     }
 
-    fn show(&self, dir: PathBuf) {
+    fn show(self: &Rc<Self>, dir: PathBuf) {
         let Some(archive) = self.archive.borrow().clone() else { return };
         let rows: Vec<_> = archive.children(&dir).into_iter().map(glib::BoxedAnyObject::new).collect();
         // Each item counts once, however many entries are below it.
@@ -513,8 +786,8 @@ impl Window {
         self.items.splice(0, self.items.n_items(), &rows);
         self.selection.unselect_all();
         self.up.set_sensitive(!dir.as_os_str().is_empty());
-        self.title.set_subtitle(&format!("/{}", dir.display()));
         *self.dir.borrow_mut() = dir;
+        self.show_path();
         self.stack.set_visible_child_name("list");
     }
 
@@ -690,6 +963,7 @@ fn main() -> glib::ExitCode {
     let error = Rc::new(RefCell::new(None));
     let e = error.clone();
     app.connect_startup(move |app| {
+        app.set_accels_for_action("win.edit-location", &["<Control>l"]);
         *e.borrow_mut() = s.mount().err();
         let css = gtk::CssProvider::new();
         css.load_from_string(include_str!("style.css"));
@@ -711,7 +985,7 @@ fn main() -> glib::ExitCode {
             w.toast(e);
         }
         if let Some(file) = file {
-            w.open(file.clone(), extract_here);
+            w.open(file.clone(), PathBuf::new(), extract_here);
         }
         w.window.present();
     };
