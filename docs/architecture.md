@@ -9,9 +9,14 @@ reading a file blocks until the extraction started by the drop has finished that
 
 The tools' output tells which files are complete (`Log` in `src/archive.rs`). These wait for the whole extraction:
 
-- the last file, so that an archive whose damage only shows at its end (`.tar.gz`) can't be served completely;
+- the last file of a tar archive, so that one whose damage only shows at its end can't be served completely;
 - everything, when the archive stores a file more than once: a later version replaces the earlier one;
 - files whose extracted size differs from the listed one, and names the tool prints differently.
+
+When the extraction fails, files the target has already copied stay there, and reading any other gives an I/O error:
+Nautilus shows "Error while copying" for that file (empty in the destination at that point; tested with a
+truncated `.tar.gz`, and with one damaged file in a `.7z` and a `.zip`). bsdtar does not check the gzip checksum, so a
+`.tar.gz` with changed bytes that still decompresses is extracted without an error.
 
 | Approach | Nautilus 50 | Thunar 4.20 | Nemo 6.6 | Dolphin 26.04 |
 |---|---|---|---|---|
