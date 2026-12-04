@@ -14,16 +14,24 @@ columnview.nautilus {
 
 columnview.nautilus > listview {
   --accent-bg-color: #959595;
-  border-spacing: 8px;
-  padding: 16px 0 24px;
+  padding: 12px 0 20px;
 }
 
+/* The gap between two rows is their transparent borders. The cells cover it, so that drags can start there. */
 columnview.nautilus > listview > row {
-  border-radius: 9px;
+  border: 4px solid transparent;
+  margin: 0 -4px;
+  border-radius: 13px;
+  background-clip: padding-box;
+  outline-offset: -6px;
+}
+
+columnview.nautilus > listview > row > cell {
+  margin: -4px 0;
 }
 
 columnview.nautilus > listview > row > cell > box {
-  padding: 6px;
+  padding: 10px 6px;
 }
 
 columnview.nautilus > listview image {

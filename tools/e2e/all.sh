@@ -11,12 +11,16 @@ out=$(realpath "$out")
  rm -f ../t.7z ../t.zip; 7zz a -bso0 -mx1 -snl ../t.7z top; 7zz a -bso0 -mx1 -snl ../t.zip top; bsdtar -czf ../t.tar.gz top)
 fail=0
 t() { # name, file manager, archive
-    if EXPECT="$out/expect" DRAG_FROM="40 91" WAIT=40 timeout 100 tools/e2e/drag.sh "$2" "$out/$1" target/debug/eightzip "$out/$3" > "$out/$1.txt" 2>&1
+    if EXPECT="${EXPECT:-$out/expect}" DRAG_FROM="${DRAG_FROM:-40 91}" WAIT=40 timeout 100 tools/e2e/drag.sh "$2" "$out/$1" target/debug/eightzip "$out/$3" > "$out/$1.txt" 2>&1
     then echo "PASS $1"; else echo "FAIL $1 (see $out/$1.txt)"; return 1; fi
 }
+mkdir -p "$out/several/d"
+(cd "$out/several" && echo a > a.txt && echo b > b.txt && echo c > d/c.txt && rm -f ../several.7z && 7zz a -bso0 ../several.7z .)
 pids=()
 for fm in nautilus thunar nemo; do for a in t.7z t.zip t.tar.gz; do t "$fm-$a" "$fm" "$a" & pids+=($!); done; done
 AFTER_DROP='swaymsg "[app_id=dev.eightzip.EightZip] kill"' t close-after-drop nautilus t.tar.gz & pids+=($!)
+# Selects every row with a rectangle that starts below the list, then drags them out by the empty part of a row.
+EXPECT="$out/several" SELECT="500 500 400 85" DRAG_FROM="450 123" t select-several nautilus several.7z & pids+=($!)
 SANDBOX=1 t sandboxed nautilus t.7z & pids+=($!)
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 exit $fail

@@ -408,14 +408,12 @@ impl Window {
             let label =
                 gtk::Label::builder().xalign(0.0).hexpand(!main).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
             if main {
-                // Only as wide as the icon and the name: a drag from the rest of the row selects.
-                row.set_halign(gtk::Align::Start);
                 row.append(&gtk::Image::new());
-                this.add_drag(&row, cell);
             } else {
                 label.add_css_class("secondary");
             }
             row.append(&label);
+            this.add_drag(&row, cell, main);
             cell.set_child(Some(&row));
         });
         let this = self.clone();
@@ -449,11 +447,26 @@ impl Window {
         (0..set.size()).filter_map(|n| Some(item_of(self.items.item(set.nth(n as u32)))?.path)).collect()
     }
 
-    fn add_drag(self: &Rc<Self>, widget: &gtk::Box, cell: &gtk::ListItem) {
+    /// Drags out the selection from anywhere in a selected row, and from the icon and name (in the `main` column) of
+    /// other rows. Drags from elsewhere select.
+    fn add_drag(self: &Rc<Self>, widget: &gtk::Box, cell: &gtk::ListItem, main: bool) {
         let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
-        // GTK starts no drag just after the press, so a quick one would draw a selection rectangle instead.
-        let view = self.view.clone();
-        source.connect_begin(move |_, _| view.set_enable_rubberband(false));
+        let (view, c) = (self.view.clone(), cell.downgrade());
+        source.connect_begin(move |source, sequence| {
+            let on_name = || {
+                let (row, (x, _)) = (source.widget()?, source.point(sequence)?);
+                let (icon, name) = (row.first_child()?.compute_bounds(&row)?, row.last_child()?.compute_bounds(&row)?);
+                let area = icon.union(&name);
+                let margin = 6.0;
+                Some((area.x() - margin..area.x() + area.width() + margin).contains(&(x as f32)))
+            };
+            if c.upgrade().is_some_and(|c| c.is_selected()) || (main && on_name().unwrap_or(false)) {
+                // GTK starts no drag just after the press, so a quick one would draw a selection rectangle instead.
+                view.set_enable_rubberband(false);
+            } else {
+                source.set_state(gtk::EventSequenceState::Denied);
+            }
+        });
         let view = self.view.clone();
         source.connect_end(move |_, _| view.set_enable_rubberband(true));
         let dragged: Dragged = Rc::default();

@@ -5,6 +5,7 @@
 #      WAIT  seconds to wait for files after the drop (default 10)
 #      SANDBOX=1 runs the file manager like a Flatpak: it cannot see our mount and gets files through the document portal
 #      AFTER_DROP command to run just after the drop
+#      SELECT "x1 y1 x2 y2" first drag a selection rectangle between these points
 #      DRAG_FROM "x y" drag start (default "400 450"), DRAG_TO "x y" (default "1400 750"), EXPECT directory the destination must become identical to
 set -euo pipefail
 : "${EXPECT:?directory with the expected result}"
@@ -61,6 +62,12 @@ wait_windows 2 || true
 sleep "${SETTLE:-3}"
 read -r fx fy <<< "${DRAG_FROM:-400 450}"; read -r tx ty <<< "${DRAG_TO:-1400 750}"
 {
+    if [ -n "${SELECT:-}" ]; then
+        read -r ax ay bx by <<< "$SELECT"
+        echo "move $ax $ay"; echo "sleep 300"; echo press
+        for i in $(seq 1 10); do echo "move $((ax + (bx - ax) * i / 10)) $((ay + (by - ay) * i / 10))"; echo "sleep 40"; done
+        echo release; echo "sleep 300"
+    fi
     echo "move $fx $fy"; echo "sleep 300"; echo press; echo "sleep 200"
     for i in $(seq 1 20); do echo "move $((fx + (tx - fx) * i / 20)) $((fy + (ty - fy) * i / 20))"; echo "sleep 40"; done
     for i in 1 2 3 4 5; do echo "move $((tx + i)) $ty"; echo "sleep 200"; done
