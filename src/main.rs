@@ -550,7 +550,7 @@ impl Window {
         let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let dropped = version();
         loop {
-            let ok = self.extract(&archive, &paths, || payload.data.clone()).await.is_some();
+            let ok = self.extract(&archive, &paths, || payload.data.clone(), Some(&payload)).await.is_some();
             payload.set(if ok { Phase::Ready } else { Phase::Failed });
             loop {
                 glib::timeout_future_seconds(2).await;
@@ -814,7 +814,7 @@ impl Window {
         let depth =
             paths.first().map_or(0, |p| p.strip_prefix("/").unwrap_or(p).components().count().saturating_sub(1));
         let tmp = || parent.join(format!(".8zip-{}", glib::uuid_string_random()));
-        let Some(tmp) = self.extract(&archive, &paths, tmp).await else { return false };
+        let Some(tmp) = self.extract(&archive, &paths, tmp, None).await else { return false };
         match place(&tmp, depth, stem.as_ref()) {
             Ok(dest) => self.toast(&format!("Extracted to {}", dest.display())),
             Err(e) => {
@@ -852,7 +852,14 @@ impl Window {
 
     /// Extracts `paths` (everything when empty) into the new directory `dest` names, asking for a password when one is
     /// needed. `dest` is called after the prompt, as a name may be taken meanwhile. Returns the directory on success.
-    async fn extract(&self, archive: &Archive, paths: &[PathBuf], dest: impl Fn() -> PathBuf) -> Option<PathBuf> {
+    /// `payload`, when given, holds `dest` and serves each file once it is extracted.
+    async fn extract(
+        &self,
+        archive: &Archive,
+        paths: &[PathBuf],
+        dest: impl Fn() -> PathBuf,
+        payload: Option<&Arc<Payload>>,
+    ) -> Option<PathBuf> {
         let encrypted = archive.below(paths).iter().any(|e| e.encrypted);
         let mut password = archive.password.borrow().clone();
         let mut wrong = false;
@@ -864,7 +871,7 @@ impl Window {
                 }
             }
             let dest = dest();
-            match self.run(archive, paths, &dest, &password).await {
+            match self.run(archive, paths, &dest, &password, payload).await {
                 Ok(()) => {
                     *archive.password.borrow_mut() = password;
                     return Some(dest);
@@ -887,8 +894,10 @@ impl Window {
         paths: &[PathBuf],
         dest: &Path,
         password: &str,
+        payload: Option<&Arc<Payload>>,
     ) -> Result<(), Option<String>> {
-        let (entries, path, job) = (archive.below(paths), archive.path.clone(), Arc::new(Job::default()));
+        let job = Arc::new(payload.cloned().map_or_else(Job::default, Job::serving));
+        let (entries, path) = (archive.below(paths), archive.path.clone());
         let what = match paths {
             [] => path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
