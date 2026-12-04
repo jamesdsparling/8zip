@@ -631,11 +631,14 @@ impl Job {
     }
 
     /// Like `feed`, but 7zz decompresses the archive of type `kind`, and checks it.
-    fn feed_decompressed(&self, mut tar: ChildStdin, archive: &Path, kind: &str) -> Result<(), String> {
+    fn feed_decompressed(&self, tar: ChildStdin, archive: &Path, kind: &str) -> Result<(), String> {
         let mut cmd = Command::new("7zz");
         cmd.args(["x", "-si", "-so", &format!("-t{kind}")]);
-        if kind == "xz" {
-            cmd.arg(format!("-mmt={}", xz_threads(archive)));
+        match kind {
+            "xz" => _ = cmd.arg(format!("-mmt={}", xz_threads(archive))),
+            // With more threads, 7zz drops the end of the contents when there is padding after the compressed data.
+            "bzip2" => _ = cmd.arg("-mmt=1"),
+            _ => {}
         }
         let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("7zz: {e}"))?;
@@ -645,13 +648,21 @@ impl Job {
         if self.is_cancelled() {
             self.cancel();
         }
+        // Returns how many zeros the contents end with.
         let copy = std::thread::spawn(move || {
-            let copied = io::copy(&mut stdout, &mut tar);
-            drop(tar);
-            match copied {
-                // bsdtar stopped reading. 7zz still has to reach the checksum.
-                Err(e) if e.kind() == ErrorKind::BrokenPipe => io::copy(&mut stdout, &mut io::sink()),
-                copied => copied,
+            let (mut tar, mut buf, mut zeros) = (Some(tar), vec![0; 256 * 1024], 0);
+            loop {
+                let n = stdout.read(&mut buf)?;
+                if n == 0 {
+                    return Ok::<_, io::Error>(zeros);
+                }
+                let last = buf[..n].iter().rev().take_while(|b| **b == 0).count();
+                zeros = if last == n { zeros + n } else { last };
+                match tar.as_mut().map_or(Ok(()), |tar| tar.write_all(&buf[..n])) {
+                    // bsdtar stopped reading. 7zz still has to reach the checksum.
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => tar = None,
+                    written => written?,
+                }
             }
         });
         let fed = self.feed(stdin, archive);
@@ -661,10 +672,12 @@ impl Job {
         let _ = stderr.read_to_end(&mut errors);
         let status = self.decompressor.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         fed?;
-        copied.map_err(|e| e.to_string())?;
+        let zeros = copied.map_err(|e| e.to_string())?;
         // 1 is a warning; no code means it was killed before it could check everything. Padding after the compressed data
-        // is harmless, and 7zz reports a wrong checksum instead when there is one.
-        let padded = String::from_utf8_lossy(&errors).contains("There are some data after the end of the payload data");
+        // is harmless, and 7zz reports a wrong checksum instead when there is one. But a second compressed stream with a
+        // damaged start looks like padding too: then the end-of-archive marker, 1024 zeros, is missing.
+        let padded = zeros >= 1024
+            && String::from_utf8_lossy(&errors).contains("There are some data after the end of the payload data");
         if status.code().is_none_or(|c| c > 1) && !padded { Err("The archive is damaged".into()) } else { Ok(()) }
     }
 
@@ -1081,9 +1094,9 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("8zip-damage-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
         // Doesn't compress, so that changed bytes still decompress.
-        let mut random = vec![0; 300_000];
+        let mut random = vec![0; 3_700_000];
         File::open("/dev/urandom").unwrap().read_exact(&mut random).unwrap();
-        fs::write(tmp.join("a"), random).unwrap();
+        fs::write(tmp.join("a"), &random).unwrap();
         let tar =
             |args: &[&str]| assert!(Command::new("bsdtar").args(args).current_dir(&tmp).status().unwrap().success());
         // With padding after the end-of-archive marker, so that bsdtar stops reading before the checksum.
@@ -1093,12 +1106,26 @@ mod tests {
             tar(&["-c", flag, "--format", "raw", "-f", &format!("t.tar.{kind}"), "t.tar"]);
             let a = Archive::open(&path, "").unwrap();
             let extract = |to: &str| Job::default().extract(&path, &a.entries, &tmp.join(to), "");
-            extract(&format!("{kind}-good")).unwrap();
             let good = fs::read(&path).unwrap();
-            if kind == "gz" {
-                fs::write(&path, [&good[..], &[0; 1000]].concat()).unwrap();
-                extract("padded").unwrap();
+            for padding in [0, 1000] {
+                fs::write(&path, [&good[..], &vec![0; padding]].concat()).unwrap();
+                let out = format!("{kind}-{padding}");
+                assert_eq!(extract(&out), Ok(()), "{out}");
+                assert!(fs::read(tmp.join(&out).join("a")).unwrap() == random, "{out}");
             }
+            // Two compressed streams, where the second starts after the file. With a damaged start it looks like padding.
+            let contents = fs::read(tmp.join("t.tar")).unwrap();
+            let (one, two) = contents.split_at(512 + random.len().next_multiple_of(512));
+            let [one, mut two] = [one, two].map(|part| {
+                fs::write(tmp.join("part"), part).unwrap();
+                tar(&["-c", flag, "--format", "raw", "-f", "part.out", "part"]);
+                fs::read(tmp.join("part.out")).unwrap()
+            });
+            fs::write(&path, [&one[..], &two].concat()).unwrap();
+            assert_eq!(extract(&format!("{kind}-streams")), Ok(()), "{kind}");
+            two[0] ^= 1;
+            fs::write(&path, [&one[..], &two].concat()).unwrap();
+            assert!(extract(&format!("{kind}-lost")).is_err(), "{kind}");
             let mut bad = good;
             bad[150_000] ^= 1;
             fs::write(&path, bad).unwrap();
