@@ -254,9 +254,32 @@ impl Node {
     }
 }
 
-/// Nodes (inode = index + 1) and the time of the last request for file contents.
+/// The root is node 0.
+#[derive(Default)]
+struct Nodes {
+    map: BTreeMap<u64, Node>,
+    /// Numbers are never used again: the kernel may still have the old node cached.
+    next: u64,
+}
+
+impl Nodes {
+    fn push(&mut self, node: Node) -> u64 {
+        let i = self.next;
+        self.map.insert(i, node);
+        self.next += 1;
+        i
+    }
+    fn get(&self, ino: INodeNo) -> Option<&Node> {
+        self.map.get(&(ino.0 - 1))
+    }
+    fn get_mut(&mut self, ino: INodeNo) -> Option<&mut Node> {
+        self.map.get_mut(&(ino.0 - 1))
+    }
+}
+
+/// Nodes (inode = number + 1) and the time of the last request for file contents.
 #[derive(Clone)]
-struct Fs(Arc<Mutex<Vec<Node>>>, Arc<Mutex<Option<Instant>>>);
+struct Fs(Arc<Mutex<Nodes>>, Arc<Mutex<Option<Instant>>>);
 
 fn dir_item(path: PathBuf) -> Item {
     Item { path, kind: Kind::Dir, size: None, mtime: SystemTime::now(), executable: true }
@@ -266,12 +289,7 @@ impl Fs {
     /// Answers with `read(extracted file)` once the payload is ready, without blocking the session thread.
     fn serve(&self, ino: INodeNo, reply: ReplyData, read: impl Fn(&Path) -> io::Result<Vec<u8>> + Send + 'static) {
         *self.1.lock().unwrap() = Some(Instant::now());
-        let found = self
-            .0
-            .lock()
-            .unwrap()
-            .get(ino.0 as usize - 1)
-            .and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
+        let found = self.0.lock().unwrap().get(ino).and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
         payload.acquire();
         // Not `readable`: a failed extraction can take that back, and this thread must never wait.
@@ -288,7 +306,9 @@ impl Fs {
                 data = None;
             }
             // Remembers the size before the contents can be removed.
-            fs.0.lock().unwrap()[ino.0 as usize - 1].attr(ino.0 - 1);
+            if let Some(node) = fs.0.lock().unwrap().get_mut(ino) {
+                node.attr(ino.0 - 1);
+            }
             payload.release();
             match data {
                 Some(data) => reply.data(&data),
@@ -299,22 +319,21 @@ impl Fs {
     }
 
     fn payload(&self, ino: INodeNo) -> Option<Arc<Payload>> {
-        self.0.lock().unwrap().get(ino.0 as usize - 1)?.payload.clone()
+        self.0.lock().unwrap().get(ino)?.payload.clone()
     }
 
-    fn child(nodes: &mut Vec<Node>, parent: usize, name: &OsStr, item: Item, payload: &Arc<Payload>) -> usize {
-        if let Some(i) = nodes[parent].children.get(name) {
-            return *i as usize;
+    fn child(nodes: &mut Nodes, parent: u64, name: &OsStr, item: Item, payload: &Arc<Payload>) -> u64 {
+        if let Some(i) = nodes.map[&parent].children.get(name) {
+            return *i;
         }
-        let i = nodes.len();
-        nodes.push(Node { item, children: BTreeMap::new(), payload: Some(payload.clone()), open: 0 });
-        nodes[parent].children.insert(name.into(), i as u64);
+        let i = nodes.push(Node { item, children: BTreeMap::new(), payload: Some(payload.clone()), open: 0 });
+        nodes.map.get_mut(&parent).unwrap().children.insert(name.into(), i);
         i
     }
 
     fn add(&self, items: &[Item], payload: &Arc<Payload>) -> String {
         let mut nodes = self.0.lock().unwrap();
-        let name = nodes.len().to_string();
+        let name = nodes.next.to_string();
         let top = Self::child(&mut nodes, 0, name.as_ref(), dir_item(PathBuf::new()), payload);
         for item in items {
             if !item.path.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -335,16 +354,16 @@ impl Fs {
     }
 
     /// Copies node `i` and everything below it. A directory with two names would confuse the kernel.
-    fn copy(nodes: &mut Vec<Node>, i: usize) -> u64 {
-        let (item, payload, below) = (nodes[i].item.clone(), nodes[i].payload.clone(), nodes[i].children.clone());
-        let children = below.into_iter().map(|(name, i)| (name, Self::copy(nodes, i as usize))).collect();
-        nodes.push(Node { item, children, payload, open: 0 });
-        nodes.len() as u64 - 1
+    fn copy(nodes: &mut Nodes, i: u64) -> u64 {
+        let node = &nodes.map[&i];
+        let (item, payload, below) = (node.item.clone(), node.payload.clone(), node.children.clone());
+        let children = below.into_iter().map(|(name, i)| (name, Self::copy(nodes, i))).collect();
+        nodes.push(Node { item, children, payload, open: 0 })
     }
 
     /// The node at `path`.
-    fn find(nodes: &[Node], path: &Path) -> Option<usize> {
-        path.components().try_fold(0, |at, part| Some(*nodes[at].children.get(part.as_os_str())? as usize))
+    fn find(nodes: &Nodes, path: &Path) -> Option<u64> {
+        path.components().try_fold(0, |at, part| nodes.map[&at].children.get(part.as_os_str()).copied())
     }
 }
 
@@ -401,10 +420,10 @@ fn attr(ino: u64, node: &Node) -> FileAttr {
 impl Filesystem for Fs {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let mut nodes = self.0.lock().unwrap();
-        match nodes.get(parent.0 as usize - 1).and_then(|n| n.children.get(name)).copied() {
+        match nodes.get(parent).and_then(|n| n.children.get(name)).copied() {
             Some(i) => {
                 // Never waits: GTK opens dragged files on our main thread, which also ends the extraction.
-                let (ttl, attr) = nodes[i as usize].attr(i);
+                let (ttl, attr) = nodes.map.get_mut(&i).unwrap().attr(i);
                 reply.entry(&ttl, &attr, Generation(0));
             }
             None => reply.error(Errno::ENOENT),
@@ -412,26 +431,30 @@ impl Filesystem for Fs {
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        let i = ino.0 as usize - 1;
+        let i = ino.0 - 1;
         let mut nodes = self.0.lock().unwrap();
-        let Some(node) = nodes.get_mut(i) else { return reply.error(Errno::ENOENT) };
+        let Some(node) = nodes.get_mut(ino) else { return reply.error(Errno::ENOENT) };
         let Some(payload) = node.payload.clone().filter(|_| node.size_pending()) else {
-            let (ttl, attr) = node.attr(i as u64);
+            let (ttl, attr) = node.attr(i);
             return reply.attr(&ttl, &attr);
         };
+        let path = node.item.path.clone();
         drop(nodes);
         // The document portal re-exports our files with the size it sees here: 0 would make them empty.
         *self.1.lock().unwrap() = Some(Instant::now());
         let fs = self.clone();
         payload.acquire();
         std::thread::spawn(move || {
-            let path = fs.0.lock().unwrap()[i].item.path.clone();
             loop {
                 let extracted = payload.wait(&path);
-                let (known, (ttl, attr)) = {
-                    let node = &mut fs.0.lock().unwrap()[i];
-                    let attr = node.attr(i as u64);
+                let found = fs.0.lock().unwrap().get_mut(ino).map(|node| {
+                    let attr = node.attr(i);
                     (!node.unsized_file(), attr)
+                });
+                // Removed meanwhile, as the drag was cancelled.
+                let Some((known, (ttl, attr))) = found else {
+                    reply.error(Errno::ENOENT);
+                    break;
                 };
                 if known || payload.phase() == Phase::Hover {
                     reply.attr(&ttl, &attr);
@@ -452,7 +475,7 @@ impl Filesystem for Fs {
 
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
         // Without a known size the kernel would stop reading at 0 bytes, direct I/O ignores it.
-        let sized = self.0.lock().unwrap().get_mut(ino.0 as usize - 1).is_some_and(|n| {
+        let sized = self.0.lock().unwrap().get_mut(ino).is_some_and(|n| {
             n.open += 1;
             n.item.size.is_some()
         });
@@ -498,7 +521,9 @@ impl Filesystem for Fs {
         reply: ReplyEmpty,
     ) {
         if let Some(payload) = self.payload(ino) {
-            self.0.lock().unwrap()[ino.0 as usize - 1].open -= 1;
+            if let Some(node) = self.0.lock().unwrap().get_mut(ino) {
+                node.open -= 1;
+            }
             payload.release();
         }
         reply.ok();
@@ -506,13 +531,12 @@ impl Filesystem for Fs {
 
     fn readdir(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let nodes = self.0.lock().unwrap();
-        let Some(node) = nodes.get(ino.0 as usize - 1) else { return reply.error(Errno::ENOENT) };
-        let dots = [(ino.0, FileType::Directory, OsStr::new(".")), (ino.0, FileType::Directory, OsStr::new(".."))];
-        // Not `attr`: its system calls would run for every child each time the kernel asks for the next part.
-        let children =
-            node.children.iter().map(|(name, i)| (i + 1, nodes[*i as usize].item.kind.file_type(), name.as_os_str()));
-        for (n, (ino, kind, name)) in dots.into_iter().chain(children).enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(ino), n as u64 + 1, kind, name) {
+        let Some(node) = nodes.get(ino) else { return reply.error(Errno::ENOENT) };
+        let dots = [(ino.0 - 1, OsStr::new(".")), (ino.0 - 1, OsStr::new(".."))];
+        let children = node.children.iter().map(|(name, i)| (*i, name.as_os_str()));
+        for (n, (i, name)) in dots.into_iter().chain(children).enumerate().skip(offset as usize) {
+            // Not `attr`: its system calls would run for every child each time the kernel asks for the next part.
+            if reply.add(INodeNo(i + 1), n as u64 + 1, nodes.map[&i].item.kind.file_type(), name) {
                 break;
             }
         }
@@ -530,7 +554,8 @@ impl LazyFs {
     pub fn mount(mountpoint: &Path) -> io::Result<Self> {
         fs::create_dir_all(mountpoint)?;
         let root = Node { item: dir_item(PathBuf::new()), children: BTreeMap::new(), payload: None, open: 0 };
-        let fs = Fs(Arc::new(Mutex::new(vec![root])), Arc::default());
+        let fs = Fs(Arc::default(), Arc::default());
+        fs.0.lock().unwrap().push(root);
         let mut config = Config::default();
         config.mount_options =
             vec![MountOption::RO, MountOption::NoSuid, MountOption::NoDev, MountOption::FSName("8zip".into())];
@@ -548,17 +573,28 @@ impl LazyFs {
         self.mountpoint.join(self.fs.add(items, payload))
     }
 
+    /// Removes everything published for `payload`.
+    pub fn unpublish(&self, payload: &Arc<Payload>) {
+        let mut nodes = self.fs.0.lock().unwrap();
+        nodes.map.retain(|_, n| n.payload.as_ref().is_none_or(|p| !Arc::ptr_eq(p, payload)));
+        let mut root = nodes.map.remove(&0).unwrap();
+        root.children.retain(|_, i| nodes.map.contains_key(i));
+        nodes.map.insert(0, root);
+    }
+
     /// Publishes `paths` in the published directory `dir` again, with names that are UTF-8, and returns the new paths.
     pub fn publish_utf8(&self, dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
         let mut nodes = self.fs.0.lock().unwrap();
         let dir = dir.strip_prefix(&self.mountpoint).ok()?;
-        let found: Vec<usize> = paths.iter().map(|p| Fs::find(&nodes, &dir.join(p))).collect::<Option<_>>()?;
+        let found: Vec<u64> = paths.iter().map(|p| Fs::find(&nodes, &dir.join(p))).collect::<Option<_>>()?;
         let names = utf8_names(&paths.iter().map(|p| p.file_name()).collect::<Option<Vec<_>>>()?);
-        let copies: Vec<u64> = found.into_iter().map(|i| Fs::copy(&mut nodes, i)).collect();
+        let copies: Vec<u64> = found.iter().map(|i| Fs::copy(&mut nodes, *i)).collect();
         let children = names.iter().map(OsString::from).zip(copies).collect();
-        let (top, name) = (nodes.len() as u64, nodes.len().to_string());
-        nodes.push(Node { item: dir_item(PathBuf::new()), children, payload: None, open: 0 });
-        nodes[0].children.insert(name.clone().into(), top);
+        // So that `unpublish` finds it.
+        let payload = nodes.map[found.first()?].payload.clone();
+        let top = nodes.push(Node { item: dir_item(PathBuf::new()), children, payload, open: 0 });
+        let name = top.to_string();
+        nodes.map.get_mut(&0).unwrap().children.insert(name.clone().into(), top);
         Some(names.iter().map(|n| self.mountpoint.join(&name).join(n)).collect())
     }
 }
@@ -573,6 +609,33 @@ mod tests {
         let names = names.map(std::os::unix::ffi::OsStrExt::from_bytes);
         let expected = ["a\u{fffd} (2).txt", "a\u{fffd} (3).txt", "a\u{fffd}.txt", "\u{fffd}", "\u{fffd} (2)", "ok"];
         assert_eq!(utf8_names(&names), expected);
+    }
+
+    #[test]
+    fn cancelled_drags_are_removed() {
+        let tmp = std::env::temp_dir().join(format!("8zip-test-cancel-{}", std::process::id()));
+        let lazy = LazyFs::mount(&tmp).unwrap();
+        let file = |p: &str| Item {
+            path: p.into(),
+            kind: Kind::File,
+            size: Some(1),
+            mtime: SystemTime::now(),
+            executable: false,
+        };
+        let (kept, cancelled) = (Payload::new(tmp.join("0")), Payload::new(tmp.join("1")));
+        let dir = lazy.publish(&[file("d/f")], &kept);
+        let count = || lazy.fs.0.lock().unwrap().map.len();
+        let before = count();
+        let gone = lazy.publish(&[file("d/f")], &cancelled);
+        let copies = lazy.publish_utf8(&gone, &["d".into()]).unwrap();
+        assert!(copies[0].join("f").exists());
+        lazy.unpublish(&cancelled);
+        assert_eq!((count(), Arc::strong_count(&cancelled)), (before, 1));
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 1);
+        assert!(dir.join("d/f").exists());
+        assert_ne!(lazy.publish(&[file("d/f")], &cancelled), gone, "the kernel may have the old one cached");
+        drop(lazy);
+        fs::remove_dir(tmp).unwrap();
     }
 
     #[test]

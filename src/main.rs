@@ -609,6 +609,13 @@ impl Window {
             *d.borrow_mut() = Some((payload, paths));
             Some(offer)
         });
+        let (shared, d) = (self.shared.clone(), dragged.clone());
+        source.connect_drag_end(move |_, _, _| {
+            // Still there without a drop. After one, the target may read the files at any time.
+            if let (Some((payload, _)), Some(mount)) = (d.take(), shared.mount.borrow().as_ref()) {
+                mount.unpublish(&payload);
+            }
+        });
         let this = Rc::downgrade(self);
         source.connect_drag_begin(move |_, drag| {
             let Some(this) = this.upgrade() else { return };
