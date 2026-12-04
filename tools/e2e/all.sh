@@ -16,11 +16,18 @@ t() { # name, file manager, archive
 }
 mkdir -p "$out/several/d"
 (cd "$out/several" && echo a > a.txt && echo b > b.txt && echo c > d/c.txt && rm -f ../several.7z && 7zz a -bso0 ../several.7z .)
+mkdir -p "$out/links" "$out/no-links"
+(cd "$out/links" && echo a > a && ln -sf a l && cp a ../no-links && rm -f ../links.7z && 7zz a -bso0 -snl ../links.7z .)
 pids=()
 for fm in nautilus thunar nemo; do for a in t.7z t.zip t.tar.gz; do t "$fm-$a" "$fm" "$a" & pids+=($!); done; done
 AFTER_DROP='swaymsg "[app_id=dev.eightzip.EightZip] kill"' t close-after-drop nautilus t.tar.gz & pids+=($!)
 # Selects every row with a rectangle that starts below the list, then drags them out by the empty part of a row.
 EXPECT="$out/several" SELECT="500 500 400 85" DRAG_FROM="450 123" t select-several nautilus several.7z & pids+=($!)
 SANDBOX=1 t sandboxed nautilus t.7z & pids+=($!)
+# A selected link next to a file: the document portal takes no links, but the file must arrive.
+links() { SELECT="500 500 400 85" DRAG_FROM="450 123" t "links-$1" "$2" links.7z; }
+EXPECT="$out/no-links" links nautilus nautilus & pids+=($!)
+EXPECT="$out/no-links" SANDBOX=1 links sandboxed nautilus & pids+=($!)
+for fm in thunar nemo; do EXPECT="$out/links" links $fm $fm & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 exit $fail

@@ -3,7 +3,7 @@ use eightzip::{
     archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar, place},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
 };
-use gtk::{gdk, gio, glib};
+use gtk::{gdk, gio, glib, subclass::prelude::ObjectSubclassIsExt};
 use std::{
     cell::{Cell, RefCell},
     cmp::Ordering,
@@ -57,6 +57,72 @@ fn printable(name: &str) -> String {
 
 /// The payload offered by the current drag and the archive paths it holds.
 type Dragged = Rc<RefCell<Option<(Arc<Payload>, Vec<PathBuf>)>>>;
+
+glib::wrapper! {
+    /// Offers dragged files, and knows whether the target got them without the links among them.
+    pub struct Offer(ObjectSubclass<offer::Offer>) @extends gdk::ContentProvider;
+}
+
+impl Offer {
+    fn new(files: gdk::ContentProvider, links: Vec<String>) -> Self {
+        let offer: Self = glib::Object::new();
+        let _ = offer.imp().files.set(files);
+        offer.imp().links.replace(links);
+        offer
+    }
+
+    /// Takes the names of the links that the target which asked last didn't get.
+    fn left_out(&self) -> Vec<String> {
+        if self.imp().portal.get() { self.imp().links.take() } else { Vec::new() }
+    }
+}
+
+mod offer {
+    use gtk::{gdk, gio, glib, prelude::*, subclass::prelude::*};
+    use std::{
+        cell::{Cell, OnceCell, RefCell},
+        pin::Pin,
+    };
+
+    #[derive(Default)]
+    pub struct Offer {
+        pub files: OnceCell<gdk::ContentProvider>,
+        pub links: RefCell<Vec<String>>,
+        /// Whether the last request was for the list without links.
+        pub portal: Cell<bool>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Offer {
+        const NAME: &'static str = "EightZipOffer";
+        type Type = super::Offer;
+        type ParentType = gdk::ContentProvider;
+    }
+
+    impl ObjectImpl for Offer {}
+
+    impl ContentProviderImpl for Offer {
+        fn formats(&self) -> gdk::ContentFormats {
+            self.files.get().map_or_else(|| gdk::ContentFormats::new(&[]), |f| f.formats())
+        }
+
+        fn write_mime_type_future(
+            &self,
+            mime_type: &str,
+            stream: &gio::OutputStream,
+            io_priority: glib::Priority,
+        ) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
+            self.portal.set(false);
+            self.files.get().unwrap().write_mime_type_future(mime_type, stream, io_priority)
+        }
+
+        /// GTK converts the list without links to what the document portal needs.
+        fn value(&self, type_: glib::Type) -> Result<glib::Value, glib::Error> {
+            self.portal.set(true);
+            self.files.get().unwrap().value(type_)
+        }
+    }
+}
 
 /// State shared by all windows. The application is single-instance, so it owns its mount and cache.
 struct Shared {
@@ -547,9 +613,13 @@ impl Window {
         self.shared.app.action_state(NAUTILUS_STYLE).and_then(|s| s.get()).unwrap_or(false)
     }
 
-    fn selected(&self) -> Vec<PathBuf> {
+    fn selected_items(&self) -> impl Iterator<Item = Item> {
         let set = self.selection.selection();
-        (0..set.size()).filter_map(|n| Some(item_of(self.selection.item(set.nth(n as u32)))?.path)).collect()
+        (0..set.size()).filter_map(move |n| item_of(self.selection.item(set.nth(n as u32))))
+    }
+
+    fn selected(&self) -> Vec<PathBuf> {
+        self.selected_items().map(|i| i.path).collect()
     }
 
     /// Drags out the selection from anywhere in a selected row, and from the icon and name (in the `main` column) of
@@ -586,34 +656,58 @@ impl Window {
             if !cell.is_selected() {
                 this.selection.select_item(cell.position(), true);
             }
-            let (archive, paths) = (this.archive.borrow().clone()?, this.selected());
+            let archive = this.archive.borrow().clone()?;
+            let items: Vec<Item> = this.selected_items().collect();
+            let paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
             let (payload, dir) = this.shared.publish(&archive, &paths)?;
             let files: Vec<gio::File> = paths.iter().map(|p| gio::File::for_path(dir.join(p))).collect();
             let list =
                 |files: &[gio::File]| gdk::ContentProvider::for_value(&gdk::FileList::from_array(files).to_value());
-            // GTK targets get the files through the document portal, which leaves out names that aren't UTF-8.
-            let copies = if paths.iter().all(|p| p.to_str().is_some()) {
+            // GTK targets get the files through the document portal, which leaves out names that aren't UTF-8 and takes
+            // no links: GTK would follow them, and offer nothing at all if one can't be read yet.
+            let (links, others): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| i.kind == Kind::Symlink);
+            let others: Vec<PathBuf> = others.into_iter().map(|i| i.path).collect();
+            let copies = if others.iter().all(|p| p.to_str().is_some()) {
                 None
             } else {
-                this.shared.mount.borrow().as_ref()?.publish_utf8(&dir, &paths)
+                this.shared.mount.borrow().as_ref()?.publish_utf8(&dir, &others)
             };
-            let offer = match copies {
-                None => list(&files),
-                Some(copies) => {
-                    let uris: String = files.iter().map(|f| format!("{}\r\n", f.uri())).collect();
-                    let uris = gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uris));
-                    let copies: Vec<gio::File> = copies.iter().map(gio::File::for_path).collect();
-                    gdk::ContentProvider::new_union(&[uris, list(&copies)])
+            let offer = if links.is_empty() && copies.is_none() {
+                list(&files)
+            } else {
+                let uris: String = files.iter().map(|f| format!("{}\r\n", f.uri())).collect();
+                let uris = gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uris));
+                if others.is_empty() {
+                    uris
+                } else {
+                    let name = |i: &Item| printable(&i.path.file_name().unwrap_or_default().to_string_lossy());
+                    let others = copies.unwrap_or_else(|| others.iter().map(|p| dir.join(p)).collect());
+                    let others: Vec<gio::File> = others.iter().map(gio::File::for_path).collect();
+                    Offer::new(
+                        gdk::ContentProvider::new_union(&[uris, list(&others)]),
+                        links.iter().map(name).collect(),
+                    )
+                    .upcast()
                 }
             };
             *d.borrow_mut() = Some((payload, paths));
             Some(offer)
         });
-        let (shared, d) = (self.shared.clone(), dragged.clone());
-        source.connect_drag_end(move |_, _, _| {
+        let (this, shared, d) = (Rc::downgrade(self), self.shared.clone(), dragged.clone());
+        source.connect_drag_end(move |_, drag, _| {
             // Still there without a drop. After one, the target may read the files at any time.
-            if let (Some((payload, _)), Some(mount)) = (d.take(), shared.mount.borrow().as_ref()) {
-                mount.unpublish(&payload);
+            if let Some((payload, _)) = d.take() {
+                if let Some(mount) = shared.mount.borrow().as_ref() {
+                    mount.unpublish(&payload);
+                }
+            } else if let (Some(this), Ok(offer)) = (this.upgrade(), drag.content().downcast::<Offer>()) {
+                let names = offer.left_out();
+                if !names.is_empty() {
+                    this.toast(&format!(
+                        "Not copied, as the other application can't receive links: {}",
+                        names.join(", ")
+                    ));
+                }
             }
         });
         let this = Rc::downgrade(self);

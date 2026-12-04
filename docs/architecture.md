@@ -10,6 +10,11 @@ reading a file blocks until the extraction started by the drop has finished that
 Dragged items whose names aren't UTF-8 are published a second time under substitute names, because the document portal,
 which GTK targets use, leaves such names out.
 
+The portal takes no symlinks either: GTK follows them when it hands over the files, and if one can't be read yet (any link
+before the drop), the target gets nothing. So the portal's list has the other dragged items only, and a message names the
+links a drop left out. `text/uri-list`, which Thunar and Nemo read, has everything. Links dragged without anything else
+are offered only there, so that Nautilus gets them, but a sandboxed one doesn't.
+
 The tools' output tells which files are complete (`Log` in `src/archive.rs`). These wait for the whole extraction:
 
 - the last file in a tar archive that isn't empty, so that an archive whose damage only shows at its end can't be
