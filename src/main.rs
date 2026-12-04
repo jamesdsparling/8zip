@@ -570,14 +570,25 @@ impl Window {
             let (archive, paths) = (this.archive.borrow().clone()?, this.selected());
             let (payload, dir) = this.shared.publish(&archive, &paths)?;
             let files: Vec<gio::File> = paths.iter().map(|p| gio::File::for_path(dir.join(p))).collect();
-            let utf8 = paths.iter().all(|p| p.to_str().is_some());
+            let list =
+                |files: &[gio::File]| gdk::ContentProvider::for_value(&gdk::FileList::from_array(files).to_value());
+            // GTK targets get the files through the document portal, which leaves out names that aren't UTF-8.
+            let copies = if paths.iter().all(|p| p.to_str().is_some()) {
+                None
+            } else {
+                this.shared.mount.borrow().as_ref()?.publish_utf8(&dir, &paths)
+            };
+            let offer = match copies {
+                None => list(&files),
+                Some(copies) => {
+                    let uris: String = files.iter().map(|f| format!("{}\r\n", f.uri())).collect();
+                    let uris = gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uris));
+                    let copies: Vec<gio::File> = copies.iter().map(gio::File::for_path).collect();
+                    gdk::ContentProvider::new_union(&[uris, list(&copies)])
+                }
+            };
             *d.borrow_mut() = Some((payload, paths));
-            // GTK also offers the files through the document portal, which Nautilus prefers, and which leaves these out.
-            if !utf8 {
-                let uris: String = files.iter().map(|f| format!("{}\r\n", f.uri())).collect();
-                return Some(gdk::ContentProvider::for_bytes("text/uri-list", &glib::Bytes::from_owned(uris)));
-            }
-            Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()))
+            Some(offer)
         });
         let this = self.clone();
         source.connect_drag_begin(move |_, drag| {

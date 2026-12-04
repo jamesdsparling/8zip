@@ -323,6 +323,34 @@ impl Fs {
         }
         name
     }
+
+    /// Copies node `i` and everything below it. A directory with two names would confuse the kernel.
+    fn copy(nodes: &mut Vec<Node>, i: usize) -> u64 {
+        let (item, payload, below) = (nodes[i].item.clone(), nodes[i].payload.clone(), nodes[i].children.clone());
+        let children = below.into_iter().map(|(name, i)| (name, Self::copy(nodes, i as usize))).collect();
+        nodes.push(Node { item, children, payload, open: 0 });
+        nodes.len() as u64 - 1
+    }
+
+    /// The node at `path`.
+    fn find(nodes: &[Node], path: &Path) -> Option<usize> {
+        path.components().try_fold(0, |at, part| Some(*nodes[at].children.get(part.as_os_str())? as usize))
+    }
+}
+
+/// `names` as UTF-8, each different from the others. Those that are UTF-8 stay as they are.
+fn utf8_names(names: &[&OsStr]) -> Vec<String> {
+    let mut used: HashSet<String> = names.iter().filter_map(|n| Some(n.to_str()?.into())).collect();
+    let unique = |name: &&OsStr| {
+        if let Some(name) = name.to_str() {
+            return name.into();
+        }
+        let name = name.to_string_lossy();
+        let dot = name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len());
+        let numbered = (2..).map(|n| format!("{} ({n}){}", &name[..dot], &name[dot..]));
+        std::iter::once(name.to_string()).chain(numbered).find(|n| used.insert(n.clone())).unwrap()
+    };
+    names.iter().map(unique).collect()
 }
 
 fn attr(ino: u64, node: &Node) -> FileAttr {
@@ -508,11 +536,33 @@ impl LazyFs {
     pub fn publish(&self, items: &[Item], payload: &Arc<Payload>) -> PathBuf {
         self.mountpoint.join(self.fs.add(items, payload))
     }
+
+    /// Publishes `paths` in the published directory `dir` again, with names that are UTF-8, and returns the new paths.
+    pub fn publish_utf8(&self, dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        let mut nodes = self.fs.0.lock().unwrap();
+        let dir = dir.strip_prefix(&self.mountpoint).ok()?;
+        let found: Vec<usize> = paths.iter().map(|p| Fs::find(&nodes, &dir.join(p))).collect::<Option<_>>()?;
+        let names = utf8_names(&paths.iter().map(|p| p.file_name()).collect::<Option<Vec<_>>>()?);
+        let copies: Vec<u64> = found.into_iter().map(|i| Fs::copy(&mut nodes, i)).collect();
+        let children = names.iter().map(OsString::from).zip(copies).collect();
+        let (top, name) = (nodes.len() as u64, nodes.len().to_string());
+        nodes.push(Node { item: dir_item(PathBuf::new()), children, payload: None, open: 0 });
+        nodes[0].children.insert(name.clone().into(), top);
+        Some(names.iter().map(|n| self.mountpoint.join(&name).join(n)).collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substitute_names_are_unique() {
+        let names = [&b"a\xe9.txt"[..], b"a\xe8.txt", "a\u{fffd}.txt".as_bytes(), b"\xe9", b"\xe8", b"ok"];
+        let names = names.map(std::os::unix::ffi::OsStrExt::from_bytes);
+        let expected = ["a\u{fffd} (2).txt", "a\u{fffd} (3).txt", "a\u{fffd}.txt", "\u{fffd}", "\u{fffd} (2)", "ok"];
+        assert_eq!(utf8_names(&names), expected);
+    }
 
     #[test]
     fn read_only_directories_are_evicted() {
