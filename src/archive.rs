@@ -486,10 +486,12 @@ fn move_to_free(rename: Rename, from: &Path, parent: &Path, name: &OsStr) -> io:
         Some(e) if !meta.is_dir() => (Path::new(name).file_stem().unwrap_or(name), Some(e)),
         _ => (name, None),
     };
-    // A read-only directory can't move to another parent.
+    // A read-only directory can't move to another parent. Some file systems refuse to change permissions; the move then
+    // shows whether that matters.
     let mode = meta.permissions();
-    if meta.is_dir() {
-        fs::set_permissions(from, fs::Permissions::from_mode(mode.mode() | 0o700))?;
+    let locked = meta.is_dir() && mode.mode() & 0o700 != 0o700;
+    if locked {
+        let _ = fs::set_permissions(from, fs::Permissions::from_mode(mode.mode() | 0o700));
     }
     for n in 1.. {
         let mut free = stem.to_owned();
@@ -512,8 +514,8 @@ fn move_to_free(rename: Rename, from: &Path, parent: &Path, name: &OsStr) -> io:
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
             Ok(()) => {
-                if meta.is_dir() {
-                    fs::set_permissions(&to, mode)?;
+                if locked {
+                    let _ = fs::set_permissions(&to, mode);
                 }
                 return Ok(to);
             }
