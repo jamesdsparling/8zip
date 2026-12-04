@@ -55,12 +55,17 @@ fn ends_with_zero(path: &Path) -> bool {
     read.is_ok() && last == [0]
 }
 
+/// The first bytes of the file at `path`, as many as `compression` and `xz_threads` need.
+fn head(path: &Path) -> Vec<u8> {
+    let mut head = Vec::new();
+    let _ = File::open(path).and_then(|f| f.take(32).read_to_end(&mut head));
+    head
+}
+
 /// The type of a compressed tar archive that 7zz has to decompress, as bsdtar doesn't check the gzip checksum, and can
 /// miss the last one of the others: it stops reading at the end-of-archive marker.
 pub(super) fn compression(path: &Path) -> Option<&'static str> {
-    let mut head = [0; 4];
-    File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
-    match head {
+    match *head(path).first_chunk::<4>()? {
         [0x1f, 0x8b, ..] => Some("gzip"),
         [b'B', b'Z', b'h', _] => Some("bzip2"),
         [0xfd, b'7', b'z', b'X'] => Some("xz"),
@@ -73,10 +78,9 @@ pub(super) fn compression(path: &Path) -> Option<&'static str> {
 /// How many threads 7zz gets to decompress an xz file, at least 1. Each thread reads a block ahead, which costs memory
 /// and makes the progress too optimistic, so large blocks get fewer threads.
 fn xz_threads(path: &Path) -> u64 {
-    let mut head = Vec::new();
-    let read = File::open(path).and_then(|f| f.take(32).read_to_end(&mut head));
+    let head = head(path);
     // Only blocks that state both their sizes can be decompressed in parallel.
-    if read.is_err() || !head.starts_with(b"\xfd7zXZ\0") || head.get(13).is_none_or(|flags| flags & 0xc0 != 0xc0) {
+    if !head.starts_with(b"\xfd7zXZ\0") || head.get(13).is_none_or(|flags| flags & 0xc0 != 0xc0) {
         return 1;
     }
     // The compressed and the uncompressed size: 7 bits per byte, lowest first, the last byte without the top bit.

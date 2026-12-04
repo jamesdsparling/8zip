@@ -1,7 +1,7 @@
 //! Archives other than tar, with `7zz`.
 use super::{
-    Archive, CANNOT_OPEN, Entry, Job, MAYBE_WRONG, WRONG_PASSWORD, clean, error_text, has_contents, job::Log,
-    selection, set_folders, time,
+    Archive, CANNOT_OPEN, Entry, Job, MAYBE_WRONG, WRONG_PASSWORD, bsdtar::compression, clean, error_text,
+    has_contents, job::Log, selection, set_folders, time,
 };
 use crate::lazyfs::{Item, Kind};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
@@ -163,8 +163,7 @@ pub(super) fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, 
         text = format!("Path = {name}\n{text}");
     }
     // gzip records the size of its last member only, modulo 4 GiB.
-    let mut magic = [0; 2];
-    let gzip = File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic == [0x1f, 0x8b];
+    let gzip = compression(path) == Some("gzip");
     // 7zz gives files without a time the archive's.
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let encode = |name: &str| OsString::from_vec(name.chars().map(|c| c as u8).collect());
