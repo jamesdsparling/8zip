@@ -298,9 +298,10 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
     for line in stored().filter(|l| l.starts_with(b"a h") || l.starts_with(b"a -")) {
         let found = hard_link(line, find);
         if line[2] == b'-' {
-            if let Some((link, target)) = found {
+            rewritten |= found.is_some();
+            // Not a file with a name like `a link to b`.
+            if let Some((link, target)) = found.filter(|(_, target)| last_name(line, find) == Some(*target)) {
                 links.insert(entries[link].name.clone(), entries[target].name.clone());
-                rewritten = true;
             }
         } else if let Some((link, target)) = found {
             let Entry { name, item: Item { kind, size, .. }, .. } = entries[target].clone();
@@ -1669,6 +1670,15 @@ mod tests {
             Job::default().extract(&a.path, &entries, &dest, "").unwrap();
             assert_eq!(fs::read_to_string(dest.join(name)).unwrap(), text);
         }
+
+        // A file with a name like a line about a hard link.
+        let sh = "echo z > z1 && ln z1 hl && echo y > y && echo odd > 'hl link to y' \
+            && bsdtar -cf ../named.tar z1 hl y 'hl link to y'";
+        assert!(Command::new("sh").args(["-c", sh]).current_dir(&src).status().unwrap().success());
+        let a = Archive::open(&tmp.join("named.tar"), "").unwrap();
+        let dest = tmp.join("named");
+        Job::default().extract(&a.path, &a.below(&["hl".into()]), &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("hl")).unwrap(), "z\n");
 
         // `c` links to `b`, which links to `a`.
         fs::write(src.join("a"), "chain").unwrap();
