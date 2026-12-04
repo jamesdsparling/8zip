@@ -3,7 +3,7 @@ use crate::lazyfs::{Item, Kind, remove_tree};
 use gtk::prelude::FileExt;
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
@@ -12,9 +12,9 @@ use std::{
         fs::PermissionsExt,
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Command, Output, Stdio},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant, SystemTime},
@@ -28,6 +28,8 @@ pub struct Entry {
     /// Name exactly as stored, used to select it for extraction.
     pub name: OsString,
     pub encrypted: bool,
+    /// All hard links in a tar archive, from `name` to the `name` each links to. Shared by its entries.
+    pub links: Arc<HashMap<OsString, OsString>>,
     pub item: Item,
 }
 
@@ -104,12 +106,12 @@ impl Archive {
     }
 }
 
-fn run(cmd: &mut Command, password: &str) -> Result<Vec<u8>, String> {
+fn run(cmd: &mut Command, password: &str) -> Result<Output, String> {
     let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
     send_password(child.stdin.take().unwrap(), password);
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(out.stdout) } else { Err(error_text(&out.stderr)) }
+    if out.status.success() { Ok(out) } else { Err(error_text(&out.stderr)) }
 }
 
 /// `7zz` reads the password from stdin when it needs one. As an argument, other users could see it.
@@ -128,18 +130,20 @@ fn error_text(stderr: &[u8]) -> String {
     if text.lines().any(wrong_password) {
         return WRONG_PASSWORD.into();
     }
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).take(5).collect();
+    // `a ` starts the entries `list_tar` asks for.
+    let lines: Vec<&str> =
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("a ")).take(5).collect();
     if lines.is_empty() { "The archive tool failed".into() } else { lines.join("\n") }
 }
 
 fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
     let out = run(Command::new("7zz").args(["l", "-spd", "-slt", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
-    let mut text = String::from_utf8_lossy(&out).replace('\r', "");
+    let mut text = String::from_utf8_lossy(&out.stdout).replace('\r', "");
     // Formats that hold a single file without its name, such as .xz.
     let has = |key: &str| text.lines().any(|l| l.starts_with(key));
     if has("Packed Size = ") && !has("Path = ") {
         let out = run(Command::new("7zz").args(["l", "-spd", "-ba", "-sccUTF-8", "--"]).arg(path), password)?;
-        let table = String::from_utf8_lossy(&out);
+        let table = String::from_utf8_lossy(&out.stdout);
         let name = default_name(&text, &table).ok_or("7zz did not name the file in the archive")?;
         text = format!("Path = {name}\n{text}");
     }
@@ -178,6 +182,7 @@ fn list_7z(path: &Path, password: &str) -> Result<Vec<Entry>, String> {
                     executable: mode.contains('x'),
                 },
                 encrypted: get("Encrypted") == Some("+"),
+                links: Arc::default(),
                 name,
             })
         })
@@ -200,8 +205,10 @@ fn time(unix: i64) -> SystemTime {
 fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     let mut at = OsString::from("@");
     at.push(path);
-    let out = run(Command::new("bsdtar").args(["-cf", "-", "--format=mtree"]).arg(at), "")?;
-    Ok(out
+    // mtree does not tell hard links from empty files, `-vv` lists them on stderr.
+    let out = run(Command::new("bsdtar").args(["-cvvf", "-", "--format=mtree"]).arg(at), "")?;
+    let mut entries: Vec<Entry> = out
+        .stdout
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty() && !l.starts_with(b"#"))
         .filter_map(|line| {
@@ -226,13 +233,43 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
                     executable: mode & 0o100 != 0,
                 },
                 encrypted: false,
+                links: Arc::default(),
                 name,
             })
         })
-        .collect())
+        .collect();
+    let index: HashMap<PathBuf, usize> = entries.iter().enumerate().map(|(i, e)| (e.item.path.clone(), i)).collect();
+    let find = |name: &[u8]| index.get(&clean(&unescape(name))).copied();
+    let (mut links, mut all_found) = (HashMap::new(), true);
+    for line in out.stderr.split(|b| *b == b'\n').filter(|l| l.starts_with(b"a h")) {
+        if let Some((link, target)) = hard_link(line, find) {
+            let Entry { name, item: Item { kind, size, .. }, .. } = entries[target].clone();
+            links.insert(entries[link].name.clone(), name);
+            (entries[link].item.kind, entries[link].item.size) = (kind, size);
+        } else {
+            all_found = false;
+        }
+    }
+    let links = Arc::new(links);
+    entries.iter_mut().for_each(|e| e.links = links.clone());
+    if !all_found {
+        // Any of these may be a hard link with contents.
+        entries.iter_mut().filter(|e| e.item.size == Some(0)).for_each(|e| e.item.size = None);
+    }
+    Ok(entries)
 }
 
-/// mtree writes special bytes as `\ooo`.
+/// The link and its target in `a hrw-r--r--  0 user group  0 Dec  3 20:36 link link to target`. Any part can contain
+/// spaces, so `find` decides what is a name.
+fn hard_link(line: &[u8], find: impl Fn(&[u8]) -> Option<usize>) -> Option<(usize, usize)> {
+    let to = b" link to ";
+    let last_name = |s: &[u8]| (0..s.len()).filter(|i| s[*i] == b' ').find_map(|i| find(&s[i + 1..]));
+    (0..line.len())
+        .filter(|i| line[*i..].starts_with(to))
+        .find_map(|i| Some((last_name(&line[..i])?, find(&line[i + to.len()..])?)))
+}
+
+/// bsdtar writes special bytes as `\ooo`, and a backslash also as `\\`.
 fn unescape(s: &[u8]) -> OsString {
     let (mut out, mut i) = (Vec::new(), 0);
     while i < s.len() {
@@ -241,7 +278,13 @@ fn unescape(s: &[u8]) -> OsString {
             .flatten()
             .and_then(|o| u8::from_str_radix(std::str::from_utf8(o).ok()?, 8).ok());
         out.push(octal.unwrap_or(s[i]));
-        i += if octal.is_some() { 4 } else { 1 };
+        i += if octal.is_some() {
+            4
+        } else if s[i..].starts_with(br"\\") {
+            2
+        } else {
+            1
+        };
     }
     OsString::from_vec(out)
 }
@@ -256,6 +299,8 @@ pub struct Job {
     decompressor: Mutex<Option<Child>>,
     started: Mutex<Option<Instant>>,
     result: Mutex<Option<Result<(), String>>>,
+    /// Whether the archive is read again after this, so that progress stops halfway.
+    read_again: AtomicBool,
 }
 
 impl Job {
@@ -299,19 +344,55 @@ impl Job {
     }
 
     fn run(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
+        let names: HashSet<&OsString> = entries.iter().map(|e| &e.name).collect();
+        // A hard link can only be extracted when the file it links to exists, which can be a hard link too.
+        let mut targets = HashSet::new();
+        for e in entries {
+            let mut name = &e.name;
+            // Stops at names seen before, so also when links form a loop.
+            while let Some(target) = e.links.get(name).filter(|t| targets.insert(*t)) {
+                name = target;
+            }
+        }
+        let all: Vec<&OsString> = entries.iter().map(|e| &e.name).collect();
+        if targets.is_subset(&names) {
+            return self.run_tool(archive, &all, dest, password, None);
+        }
+        // Not all are selected: extract them to a directory of their own first, and link to them there.
+        let taken = |dir: &String| entries.iter().any(|e| e.item.path.starts_with(dir));
+        let dir = (0..).map(|n| format!(".links{n}")).find(|d| !taken(d)).unwrap();
+        let path = dest.join(&dir);
+        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        self.read_again.store(true, Relaxed);
+        let extracted = self.run_tool(archive, &Vec::from_iter(targets), &path, password, None);
+        self.read_again.store(false, Relaxed);
+        extracted?;
+        self.run_tool(archive, &all, dest, password, Some(&dir))?;
+        remove_tree(&path).map_err(|e| e.to_string())
+    }
+
+    /// Extracts `names` to `dest`. Hard links get their files from the directory `links` in `dest`, if given.
+    fn run_tool(
+        &self,
+        archive: &Path,
+        names: &[&OsString],
+        dest: &Path,
+        password: &str,
+        links: Option<&str>,
+    ) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list = Vec::new();
-        let paths: HashSet<&Path> = entries.iter().map(|e| e.item.path.as_path()).collect();
-        for e in entries {
+        let paths: HashSet<PathBuf> = names.iter().map(|n| clean(n)).collect();
+        for name in names {
             // bsdtar extracts everything below a listed name, and is slow with a long list.
-            if tar && e.item.path.ancestors().skip(1).any(|a| paths.contains(a)) {
+            if tar && clean(name).ancestors().skip(1).any(|a| paths.contains(a)) {
                 continue;
             }
             // 7zz trims unquoted names.
             if !tar {
                 list.push(b'"');
             }
-            for b in e.name.as_bytes() {
+            for b in name.as_bytes() {
                 if tar && b"*?[]$\\".contains(b) {
                     list.push(b'\\');
                 }
@@ -331,6 +412,10 @@ impl Job {
                 .arg(arg)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null());
+            if let Some(links) = links {
+                // `RS`: only change what hard links link to.
+                c.arg("-s").arg(format!(",^,{links}/,RS"));
+            }
             c
         } else {
             let mut c = Command::new("7zz");
@@ -408,6 +493,8 @@ impl Job {
     fn feed(&self, mut stdin: impl Write, archive: &Path) -> Result<(), String> {
         let mut file = File::open(archive).map_err(|e| e.to_string())?;
         let total = file.metadata().map_or(1, |m| m.len().max(1));
+        let start = self.permille.load(Relaxed) as u64;
+        let share = if self.read_again.load(Relaxed) { 500 } else { 1000 } - start;
         let (mut buf, mut done) = (vec![0; 256 * 1024], 0);
         loop {
             let n = file.read(&mut buf).map_err(|e| e.to_string())?;
@@ -421,7 +508,7 @@ impl Job {
                 Err(e) => return Err(e.to_string()),
             }
             done += n as u64;
-            self.permille.store((done * 1000 / total) as u32, Relaxed);
+            self.permille.store((start + done * share / total) as u32, Relaxed);
         }
     }
 
@@ -793,6 +880,67 @@ mod tests {
         assert!(Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").is_err());
         assert!(!tmp.join("out").exists());
         remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn hard_links() {
+        let tmp = std::env::temp_dir().join(format!("8zip-links-{}", std::process::id()));
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("a dir")).unwrap();
+        fs::create_dir_all(src.join("z")).unwrap();
+        fs::write(src.join("a dir/[x] é"), "hello").unwrap();
+        fs::write(src.join("a dir/empty"), "").unwrap();
+        let links = ["z/b", "z/x b", r"z/back\134slash", "z/one link to é"];
+        for link in links {
+            fs::hard_link(src.join("a dir/[x] é"), src.join(link)).unwrap();
+        }
+        let mut tar = Command::new("bsdtar");
+        tar.args(["-czf", "../t.tar.gz", "--uname", "my user", "a dir", "z"]).current_dir(&src);
+        assert!(tar.status().unwrap().success());
+        let a = Archive::open(&tmp.join("t.tar.gz"), "").unwrap();
+        for e in a.entries.iter().filter(|e| e.item.kind == Kind::File) {
+            assert_eq!(e.item.size, Some(if e.item.path.ends_with("empty") { 0 } else { 5 }), "{e:?}");
+        }
+        for (n, link) in links.iter().enumerate() {
+            let dest = tmp.join(n.to_string());
+            Job::default().extract(&a.path, &a.below(&[link.into()]), &dest, "").unwrap();
+            assert_eq!(fs::read_to_string(dest.join(link)).unwrap(), "hello");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "only the selection is left");
+        }
+        let dest = tmp.join("all");
+        Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("a dir/[x] é")).unwrap(), "hello");
+
+        // Links to a selected and to an unselected file, and a file called like the directory for the latter.
+        fs::write(src.join(".links0"), "mine").unwrap();
+        fs::write(src.join("z/own"), "own").unwrap();
+        fs::hard_link(src.join("z/own"), src.join("z/own 2")).unwrap();
+        let mut tar = Command::new("bsdtar");
+        tar.args(["-cJf", "../mixed.tar.xz", "--options", "xz:threads=2", "./a dir", "./z", "./.links0"]);
+        assert!(tar.current_dir(&src).status().unwrap().success());
+        let a = Archive::open(&tmp.join("mixed.tar.xz"), "").unwrap();
+        let (dest, job) = (tmp.join("mixed"), Job::default());
+        job.extract(&a.path, &a.below(&["z".into(), ".links0".into()]), &dest, "").unwrap();
+        for (file, text) in [("z/b", "hello"), ("z/own", "own"), ("z/own 2", "own"), (".links0", "mine")] {
+            assert_eq!(fs::read_to_string(dest.join(file)).unwrap(), text, "{file}");
+        }
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 2, "only the selection is left");
+        assert!(job.fraction() > 0.9);
+
+        // `c` links to `b`, which links to `a`.
+        fs::write(src.join("a"), "chain").unwrap();
+        fs::hard_link(src.join("a"), src.join("b")).unwrap();
+        fs::hard_link(src.join("a"), src.join("c")).unwrap();
+        let sh = "bsdtar -cf ab.tar a b && bsdtar -cf bc.tar b c && bsdtar -cf c.tar --exclude b @bc.tar \
+            && bsdtar -cf ../chain.tar @ab.tar @c.tar && bsdtar -tvf ../chain.tar | grep -q 'c link to b'";
+        assert!(Command::new("sh").args(["-c", sh]).current_dir(&src).status().unwrap().success());
+        let a = Archive::open(&tmp.join("chain.tar"), "").unwrap();
+        assert!(a.entries.iter().all(|e| e.item.size == Some(5)));
+        let dest = tmp.join("chain");
+        Job::default().extract(&a.path, &a.below(&["c".into()]), &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("c")).unwrap(), "chain");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "only the selection is left");
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
