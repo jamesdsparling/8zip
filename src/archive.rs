@@ -708,6 +708,9 @@ impl Job {
         if status.success() {
             return Ok(());
         }
+        if tar && only_devices_failed(archive, &errors) {
+            return Ok(());
+        }
         let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
         Err(error_text(&errors))
     }
@@ -817,6 +820,46 @@ impl Job {
             }
         }
     }
+}
+
+/// Whether bsdtar extracted everything but device nodes, which only root can create, and hard links to them.
+fn only_devices_failed(archive: &Path, errors: &[u8]) -> bool {
+    let find = |line: &[u8], text: &[u8]| line.windows(text.len()).position(|w| w == text);
+    let mut failed = Vec::new();
+    for line in errors.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        if line.starts_with(b"bsdtar: Error exit delayed") || line.starts_with(b"bsdtar: Removing leading ") {
+            continue;
+        }
+        let link = b": Hard-link target '";
+        if let Some(i) = find(line, b": Can't create '") {
+            failed.push(clean(&unescape(&line[..i])));
+        } else if let Some(target) = find(line, link).map(|i| &line[i + link.len()..])
+            && let Some(end) = find(target, b"' does not exist")
+        {
+            failed.push(clean(&unescape(&target[..end])));
+        } else {
+            return false;
+        }
+    }
+    if failed.is_empty() {
+        return false;
+    }
+    // Other files can fail like this too, such as symlinks on FAT.
+    let mut list = Command::new("bsdtar");
+    let Ok(out) = Job::default().read_tar(list.args(["-cPf", "-", "--format=mtree", "@-"]), archive) else {
+        return false;
+    };
+    let (mut devices, mut others) = (HashSet::new(), false);
+    for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")) {
+        let mut words = line.split(|b| *b == b' ');
+        let name = words.next().unwrap_or_default();
+        if words.any(|w| w == b"type=char" || w == b"type=block") {
+            devices.insert(clean(&unescape(name)));
+        } else {
+            others = true;
+        }
+    }
+    others && failed.iter().all(|f| devices.contains(f))
 }
 
 /// Moves what was extracted into the temporary directory `tmp` next to it, and removes `tmp`. A single item moves as it
@@ -1607,6 +1650,61 @@ mod tests {
         Job::default().extract(&a.path, &a.below(&["c".into()]), &dest, "").unwrap();
         assert_eq!(fs::read_to_string(dest.join("c")).unwrap(), "chain");
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "only the selection is left");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn device_nodes() {
+        let tmp = std::env::temp_dir().join(format!("8zip-devices-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("file"), "text").unwrap();
+        let pack = |name: &str, spec: &str| {
+            fs::write(tmp.join("spec"), format!("#mtree\n{spec}")).unwrap();
+            let mut pack = Command::new("bsdtar");
+            assert!(pack.args(["-cPf", name, "@spec"]).current_dir(&tmp).status().unwrap().success());
+            tmp.join(name)
+        };
+        let device = "type=char mode=0666 device=native,1,3\n";
+        let file = "type=file mode=0644 contents=file\n";
+        let path = pack(
+            "t.tar",
+            &format!(
+                "./top type=dir mode=0755\n./top/a\\040\\303\\251\\012b {device}./top/null {device}./top/z {file}"
+            ),
+        );
+        let a = Archive::open(&path, "").unwrap();
+        for (dest, entries) in [("all", Vec::new()), ("top", a.below(&["top".into()]))] {
+            let dest = tmp.join(dest);
+            Job::default().extract(&path, &entries, &dest, "").unwrap();
+            assert_eq!(fs::read_to_string(dest.join("top/z")).unwrap(), "text");
+            assert!(!dest.join("top/null").exists());
+        }
+        let payload = Payload::new(tmp.join("drag"));
+        Job::serving(payload.clone()).extract(&path, &a.entries, &payload.data, "").unwrap();
+        assert_eq!(fs::read_to_string(payload.data.join("top/z")).unwrap(), "text");
+        // A hard link to a device, which bsdtar can't pack.
+        let header = |name: &str, kind: u8, target: &str| {
+            let mut h = [0; 512];
+            let fields = [(0, name), (100, "0000644"), (124, "00000000000"), (148, "        "), (157, target)];
+            for (at, text) in fields.into_iter().chain([(257, "ustar\x0000"), (329, "0000001")]) {
+                h[at..at + text.len()].copy_from_slice(text.as_bytes());
+            }
+            h[156] = kind;
+            let sum = h.iter().map(|b| *b as u32).sum::<u32>();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            h
+        };
+        let linked = tmp.join("linked.tar");
+        let headers = [header("top/dev", b'3', ""), header("top/link", b'1', "top/dev")].concat();
+        fs::write(&linked, [headers, fs::read(&path).unwrap()].concat()).unwrap();
+        let dest = tmp.join("linked");
+        Job::default().extract(&linked, &[], &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("top/z")).unwrap(), "text");
+        assert!(!dest.join("top/link").exists());
+        // Nothing else to extract.
+        let path = pack("only.tar", &format!("./null {device}"));
+        assert!(Job::default().extract(&path, &[], &tmp.join("only"), "").is_err());
+        assert!(!tmp.join("only").exists());
         fs::remove_dir_all(tmp).unwrap();
     }
 
