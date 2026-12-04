@@ -11,7 +11,7 @@ use std::{
         ffi::{OsStrExt, OsStringExt},
         fs::PermissionsExt,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Child, ChildStdin, Command, Output, Stdio},
     sync::{
         Arc, Mutex,
@@ -64,9 +64,9 @@ fn xz_threads(path: &Path) -> u64 {
     ((150 << 20) / size.max(1)).min(6)
 }
 
-/// `./a//b` → `a/b`
+/// `./a//b` → `a/b`, and `/a` → `a`: the tools extract absolute names below the destination too.
 fn clean(name: &OsString) -> PathBuf {
-    Path::new(name).components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
+    Path::new(name).components().filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir)).collect()
 }
 
 impl Archive {
@@ -208,8 +208,9 @@ fn time(unix: i64) -> SystemTime {
 fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
     let mut at = OsString::from("@");
     at.push(path);
-    // mtree does not tell hard links from empty files, `-vv` lists them on stderr.
-    let out = run(Command::new("bsdtar").args(["-cvvf", "-", "--format=mtree"]).arg(at), "")?;
+    // mtree does not tell hard links from empty files, `-vv` lists them on stderr. With `-P` also the leading `/` of
+    // absolute names, which mtree drops.
+    let out = run(Command::new("bsdtar").args(["-cPvvf", "-", "--format=mtree"]).arg(at), "")?;
     let mut entries: Vec<Entry> = out
         .stdout
         .split(|b| *b == b'\n')
@@ -242,6 +243,20 @@ fn list_tar(path: &Path) -> Result<Vec<Entry>, String> {
             })
         })
         .collect();
+    let mut names = HashMap::new();
+    // An absolute name, not the target of a symlink.
+    if out.stderr.windows(4).any(|w| w.ends_with(b" /") && !w.starts_with(b"->")) {
+        // bsdtar only finds these with their `/`, and lists them unambiguously with `-t`.
+        let listed = run(Command::new("bsdtar").arg("-tPf").arg(path), "")?.stdout;
+        names.extend(
+            listed.split(|b| *b == b'\n').map(|l| unescape(l.strip_suffix(b"/").unwrap_or(l))).map(|n| (clean(&n), n)),
+        );
+    }
+    for e in &mut entries {
+        if let Some(name) = names.remove(&e.item.path) {
+            e.name = name;
+        }
+    }
     let index: HashMap<PathBuf, usize> = entries.iter().enumerate().map(|(i, e)| (e.item.path.clone(), i)).collect();
     let find = |name: &[u8]| index.get(&clean(&unescape(name))).copied();
     // mtree lists a file once, also when the archive has several versions of it. A link can be to any of them, which only
@@ -457,10 +472,10 @@ impl Job {
     ) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list = Vec::new();
-        let paths: HashSet<PathBuf> = names.iter().map(|n| clean(n)).collect();
+        let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
         for name in names {
             // bsdtar extracts everything below a listed name, and is slow with a long list.
-            if tar && clean(name).ancestors().skip(1).any(|a| paths.contains(a)) {
+            if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
                 continue;
             }
             // 7zz trims unquoted names.
@@ -1048,6 +1063,61 @@ mod tests {
             let (ok, readable) = extract(&archive, "");
             assert!(!ok && !readable[2] && !readable[3], "{name}");
         }
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn absolute_names() {
+        let tmp = std::env::temp_dir().join(format!("8zip-absolute-{}", std::process::id()));
+        let outside = tmp.join("outside");
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("a b.txt"), "a").unwrap();
+        fs::write(outside.join("sub/c.txt"), "c").unwrap();
+        fs::write(tmp.join("relative"), "r").unwrap();
+        fs::hard_link(outside.join("a b.txt"), outside.join("hard")).unwrap();
+        // 7zz stores full paths with `-spf`.
+        let sh = |cmd: &str| {
+            assert!(
+                Command::new("sh")
+                    .arg("-c")
+                    .arg(cmd)
+                    .arg("sh")
+                    .arg(&outside)
+                    .current_dir(&tmp)
+                    .status()
+                    .unwrap()
+                    .success()
+            )
+        };
+        sh(r#"bsdtar -cPf t.tar "$1" relative && 7zz a -bso0 -bsp0 -spf t.zip "$1" relative"#);
+        remove_tree(&outside).unwrap();
+        let inside = outside.strip_prefix("/").unwrap();
+        let mount = crate::lazyfs::LazyFs::mount(&tmp.join("mnt")).unwrap();
+        for name in ["t.tar", "t.zip"] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            assert!(a.entries.iter().all(|e| e.item.path.is_relative()), "{name}");
+            assert!(a.entries.iter().any(|e| e.name.as_bytes().starts_with(b"/")), "{name} has absolute names");
+            let top = a.children(Path::new(""));
+            let first = inside.components().next().unwrap();
+            assert!(top.iter().any(|i| i.path == Path::new(&first)), "{name}");
+            let selections =
+                [vec![], vec![inside.join("a b.txt")], vec![inside.join("hard")], vec![inside.join("sub")]];
+            for (n, selection) in selections.iter().enumerate() {
+                let dest = tmp.join(format!("out-{name}-{n}"));
+                let payload = Payload::new(dest.clone());
+                payload.set(crate::lazyfs::Phase::Extracting);
+                let entries = a.below(selection);
+                let items: Vec<Item> = entries.iter().map(|e| e.item.clone()).collect();
+                let dragged = mount.publish(&items, &payload);
+                Job::serving(payload.clone()).extract(&a.path, &entries, &dest, "").unwrap();
+                payload.set(crate::lazyfs::Phase::Ready);
+                let files = items.iter().filter(|i| i.kind == Kind::File);
+                files.for_each(|i| assert_eq!(fs::read(dragged.join(&i.path)).unwrap().len(), 1, "{name} {i:?}"));
+                assert!(entries.iter().all(|e| dest.join(&e.item.path).exists()), "{name} {selection:?}");
+                assert!(!outside.exists(), "{name} {selection:?}: written outside the destination");
+            }
+        }
+        drop(mount);
         remove_tree(&tmp).unwrap();
     }
 
