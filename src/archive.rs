@@ -28,6 +28,10 @@ pub const WRONG_PASSWORD: &str = "Wrong password";
 const MAYBE_WRONG: &str = " in encrypted file. Wrong password? : ";
 const CANNOT_OPEN: &str = "Cannot open encrypted archive. Wrong password?";
 
+/// What 7zz reports for a symlink or hard link it refuses, before its name.
+const REFUSED: [&str; 2] =
+    ["ERROR: Dangerous link path was ignored : ", "ERROR: Dangerous link via another link was ignored : "];
+
 const LATER_PART: &str = "This is a later part of a split archive. All parts must be in the same folder";
 
 #[derive(Clone, Debug)]
@@ -39,8 +43,6 @@ pub struct Entry {
     pub links: Arc<HashMap<OsString, OsString>>,
     /// Whether an extracted file may still be replaced or written again, as the archive has its contents repeatedly.
     pub rewritten: bool,
-    /// Whether 7zz can print the targets of the archive's symlinks, as their contents.
-    pub link_contents: bool,
     pub item: Item,
 }
 
@@ -312,7 +314,6 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let encode = |name: &str| OsString::from_vec(name.chars().map(|c| c as u8).collect());
     let mut links = HashMap::new();
-    let mut link_contents = true;
     let mut entries: Vec<Entry> = text
         .split("\n\n")
         .filter_map(|block| {
@@ -325,11 +326,6 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
             let mode = attrs.split(' ').next_back().unwrap_or("");
             // Windows symlinks have no mode, and those to directories are listed as folders.
             let symlink = mode.starts_with('l') || get("Symbolic Link").is_some_and(|target| !target.is_empty());
-            let size = get("Size").filter(|_| !gzip).and_then(|s| s.parse().ok());
-            // Some formats have no contents for a symlink. `L` is a Windows one, with other contents than its target.
-            let target = get("Symbolic Link").map_or(0, |target| target.chars().count() as u64);
-            let readable = size.is_some_and(|s| (1..4096).contains(&s) && (target == 0 || target == s));
-            link_contents &= !(symlink && !readable || attrs.split(' ').next().unwrap_or("").contains('L'));
             let kind = if symlink {
                 Kind::Symlink
             } else if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') {
@@ -345,21 +341,20 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
                 })
                 .map_or(archive_time, |t| time(t.to_unix()));
             Some(Entry {
-                item: Item { path: clean(&name), kind, size, mtime, executable: mode.contains('x') },
+                item: Item {
+                    path: clean(&name),
+                    kind,
+                    size: get("Size").filter(|_| !gzip).and_then(|s| s.parse().ok()),
+                    mtime,
+                    executable: mode.contains('x'),
+                },
                 encrypted: get("Encrypted") == Some("+"),
                 links: Arc::default(),
                 rewritten: false,
-                link_contents: false,
                 name,
             })
         })
         .collect();
-    // With a repeated name, 7zz would remove a file for the symlink it then leaves out.
-    if link_contents && entries.iter().any(|e| e.item.kind == Kind::Symlink) {
-        let mut seen = HashSet::new();
-        link_contents = entries.iter().all(|e| seen.insert(written(&e.name)));
-        entries.iter_mut().for_each(|e| e.link_contents = link_contents);
-    }
     if !links.is_empty() {
         let mut stored = HashMap::new();
         for e in &entries {
@@ -427,7 +422,6 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
                 encrypted: false,
                 links: Arc::default(),
                 rewritten: false,
-                link_contents: false,
                 name,
             })
         })
@@ -592,8 +586,8 @@ pub struct Job {
     partial: AtomicBool,
     /// Whether the archive is read again after this, so that progress stops halfway.
     read_again: AtomicBool,
-    /// Whether 7zz leaves out the symlinks, for `create_links`.
-    no_links: AtomicBool,
+    /// The errors of 7zz, for `create_refused`.
+    errors: Mutex<Vec<u8>>,
     /// The archive, when a tool reads it directly: its position is the progress.
     input: Mutex<Option<File>>,
     /// Gets the files as they are extracted.
@@ -702,19 +696,8 @@ impl Job {
         *self.started.lock().unwrap() = Some(Instant::now());
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
         let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
-            let links: Vec<&Entry> = entries.iter().filter(|e| e.item.kind == Kind::Symlink).collect();
-            let create = !links.is_empty() && links.iter().all(|e| e.link_contents);
-            self.no_links.store(create, Relaxed);
-            self.read_again.store(create, Relaxed);
             let mut result = self.run(archive, entries, dest, password).and_then(|()| self.check_end(archive));
-            self.read_again.store(false, Relaxed);
-            if create {
-                // Also after a failure, as the intact files can be kept.
-                if result.is_ok() || self.keep && !self.is_cancelled() && result != Err(WRONG_PASSWORD.into()) {
-                    result = result.and(self.create_links(archive, &links, dest, password));
-                }
-                result = result.and_then(|()| check_extracted(dest));
-            } else if !is_tar(archive) {
+            if !is_tar(archive) {
                 // Also after a failure, as the intact files can be kept.
                 result = result.and(restore_links(dest).map_err(|e| e.to_string()));
             }
@@ -751,7 +734,8 @@ impl Job {
         let all: Vec<&OsString> = entries.iter().map(|e| &e.name).collect();
         let log = self.log(entries);
         if targets.is_subset(&names) {
-            return self.run_tool(archive, &all, dest, password, None, log);
+            let result = self.run_tool(archive, &all, dest, password, None, log);
+            return result.or_else(|e| self.create_refused(archive, entries, dest, password).ok_or(e));
         }
         if !is_tar(archive) {
             // 7zz only links to files in `dest`: extract them too, and remove them after. Not those that would replace a
@@ -761,9 +745,7 @@ impl Job {
             let extra: Vec<&OsString> = extra.collect();
             let extracted = self.run_tool(archive, &[&all[..], &extra].concat(), dest, password, None, log);
             let removed = remove_extra(&extra, &selected, dest).map_err(|e| e.to_string());
-            return extracted
-                .and(removed)
-                .and_then(|()| if self.no_links.load(Relaxed) { Ok(()) } else { check_extracted(dest) });
+            return extracted.and(removed).and_then(|()| check_extracted(dest));
         }
         // Not all are selected: extract them to a directory of their own first, and link to them there.
         let taken = |dir: &String| entries.iter().any(|e| e.item.path.starts_with(dir));
@@ -806,7 +788,37 @@ impl Job {
         log: Option<Log>,
     ) -> Result<(), String> {
         let tar = is_tar(archive);
-        let (list, mut args) = list_names(names, tar);
+        let mut list = Vec::new();
+        let (mut args, mut args_size) = (Vec::new(), 0);
+        let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
+        for name in names {
+            // bsdtar extracts everything below a listed name, and is slow with a long list.
+            if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
+                continue;
+            }
+            // 7zz also splits the list at `\r`.
+            if !tar && name.as_bytes().contains(&b'\r') {
+                let mut arg = OsString::from("-i!");
+                arg.push(name);
+                // The system limits the arguments to 2 MiB. `missing` finds what is left out.
+                args_size += arg.len() + 9;
+                if args_size < 1 << 20 {
+                    args.push(arg);
+                }
+                continue;
+            }
+            // 7zz trims unquoted names.
+            if !tar {
+                list.push(b'"');
+            }
+            for b in name.as_bytes() {
+                if tar && b"*?[]$\\".contains(b) {
+                    list.push(b'\\');
+                }
+                list.push(*b);
+            }
+            list.extend(if tar { &b"\0"[..] } else { b"\"\n" });
+        }
         let (list_file, _) = gtk::gio::File::new_tmp(Some("8zip-XXXXXX")).map_err(|e| e.to_string())?;
         let list_path = list_file.path().unwrap();
         let mut arg = OsString::from(if tar { "" } else { "-i@" });
@@ -845,7 +857,6 @@ impl Job {
                     "-scsWIN",
                     "-sccUTF-8",
                 ])
-                .args(self.no_links.load(Relaxed).then_some("-snl-"))
                 .args(args)
                 .arg("--")
                 .arg(archive)
@@ -857,7 +868,7 @@ impl Job {
         let result = written.and_then(|()| self.supervise(&mut cmd, archive, password, log));
         let _ = fs::remove_file(list_path);
         result?;
-        if names.is_empty() || self.no_links.load(Relaxed) { Ok(()) } else { check_extracted(dest) }
+        if names.is_empty() { Ok(()) } else { check_extracted(dest) }
     }
 
     fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, mut log: Option<Log>) -> Result<(), String> {
@@ -927,6 +938,9 @@ impl Job {
             return Ok(());
         }
         let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
+        if !tar && status.code() == Some(2) {
+            *self.errors.lock().unwrap() = errors.clone();
+        }
         if !tar && let Some(dest) = cmd.get_current_dir() {
             let text = String::from_utf8_lossy(&errors);
             if is_right_password(archive, dest, &text) {
@@ -936,64 +950,60 @@ impl Job {
         Err(error_text(&errors))
     }
 
-    /// Creates the symlinks that 7zz left out, with the targets it prints. None of them when those are not as listed. Never
-    /// replaces anything, or goes through another symlink.
-    fn create_links(&self, archive: &Path, links: &[&Entry], dest: &Path, password: &str) -> Result<(), String> {
-        let unreadable = || "The targets of the symbolic links could not be read".to_string();
-        let names: Vec<&OsString> = links.iter().map(|e| &e.name).collect();
-        let (list, mut args) = list_names(&names, false);
-        let (list_file, _) = gtk::gio::File::new_tmp(Some("8zip-XXXXXX")).map_err(|e| e.to_string())?;
-        let list_path = list_file.path().unwrap();
-        if !list.is_empty() {
-            let mut arg = OsString::from("-i@");
-            arg.push(&list_path);
-            args.push(arg);
+    /// 7zz refuses symlinks that may lead out of `dest`, also many that don't. When nothing else went wrong, creates them
+    /// now that all files are written. `None` if that fails for any.
+    fn create_refused(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Option<()> {
+        let errors = std::mem::take(&mut *self.errors.lock().unwrap());
+        let symlinks = entries.iter().filter(|e| e.item.kind == Kind::Symlink);
+        let names: HashSet<&[u8]> = symlinks.map(|e| e.name.as_bytes()).collect();
+        let mut refused = HashSet::new();
+        for line in errors.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            // Then the name and the target, which can both contain ` : `.
+            let text = REFUSED.iter().find_map(|r| line.strip_prefix(r.as_bytes()))?;
+            let ends = (0..text.len()).filter(|i| text[*i..].starts_with(b" : "));
+            let found: Vec<&[u8]> = ends.map(|i| &text[..i]).filter(|n| names.contains(n)).collect();
+            let [name] = found[..] else { return None };
+            refused.insert(written(&OsStr::from_bytes(name).to_owned()));
         }
-        let mut cmd = Command::new("7zz");
-        cmd.args(["x", "-so", "-spd", "-bsp2", "-scsWIN", "-sccUTF-8"]).args(args).arg("--").arg(archive);
-        let total = links.iter().filter_map(|e| e.item.size).sum();
-        let read = fs::write(&list_path, list)
-            .map_err(|e| e.to_string())
-            .and_then(|()| self.read_links(&mut cmd, total, password));
-        let _ = fs::remove_file(list_path);
-        let mut targets = &read?.ok_or_else(unreadable)?[..];
-        let root = dest.canonicalize().map_err(|e| e.to_string())?;
-        let mut failed = Vec::new();
-        for e in links {
-            let (target, rest) = targets.split_at(e.item.size.unwrap() as usize);
-            targets = rest;
-            let path = written(&e.name);
-            if let Err(error) = create_link(&root, &path, target, e.item.mtime) {
-                failed.push(format!("{}: {error}", path.display()));
-            }
+        // Another entry with the same path may have replaced the symlink.
+        let links: Vec<&Entry> = entries.iter().filter(|e| refused.contains(&written(&e.name))).collect();
+        if links.is_empty() || links.len() != refused.len() {
+            return None;
         }
-        match &failed[..] {
-            [] => Ok(()),
-            [first] => Err(format!("A symbolic link could not be created.\n{first}")),
-            [first, ..] => Err(format!("{} symbolic links could not be created.\n{first}", failed.len())),
+        let sizes = links.iter().map(|e| e.item.size.map(|s| s as usize)).collect::<Option<Vec<_>>>()?;
+        let targets = self.read_targets(archive, &links, sizes.iter().sum(), password)?;
+        let root = dest.canonicalize().ok()?;
+        let (mut rest, mut created) = (&targets[..], true);
+        for (e, size) in links.iter().zip(sizes) {
+            let (target, next) = rest.split_at(size);
+            rest = next;
+            created &= create_link(&root, &written(&e.name), target, e.item.mtime).is_ok();
         }
+        created.then_some(())
     }
 
-    /// What `cmd` prints, if it succeeds and that is `total` bytes.
-    fn read_links(&self, cmd: &mut Command, total: u64, password: &str) -> Result<Option<Vec<u8>>, String> {
-        let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-        let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take(), child.stderr.take().unwrap());
+    /// The targets of `links` one after another, if they have `total` bytes as listed.
+    fn read_targets(&self, archive: &Path, links: &[&Entry], total: usize, password: &str) -> Option<Vec<u8>> {
+        let mut cmd = Command::new("7zz");
+        cmd.args(["x", "-so", "-spd", "-sccUTF-8"]);
+        for e in links {
+            let mut arg = OsString::from("-i!");
+            arg.push(&e.name);
+            cmd.arg(arg);
+        }
+        cmd.arg("--").arg(archive).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let (stdin, stdout) = (child.stdin.take()?, child.stdout.take()?);
         *self.child.lock().unwrap() = Some(child);
         if self.is_cancelled() {
             self.cancel();
         }
         send_password(stdin, password);
-        let mut data = Vec::new();
-        let null = File::open("/dev/null").map_err(|e| e.to_string())?;
-        std::thread::scope(|s| {
-            s.spawn(|| self.watch(stderr, None, &null));
-            // Dropping `stdout` ends 7zz when it prints more.
-            stdout.unwrap().take(total + 1).read_to_end(&mut data)
-        })
-        .map_err(|e| e.to_string())?;
-        let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
-        Ok((status.success() && data.len() as u64 == total).then_some(data))
+        let mut targets = Vec::new();
+        // 7zz ends when it prints more, as the pipe is closed.
+        let read = stdout.take(total as u64 + 1).read_to_end(&mut targets);
+        let status = self.child.lock().unwrap().as_mut().unwrap().wait().ok()?;
+        (read.is_ok() && status.success() && targets.len() == total).then_some(targets)
     }
 
     /// Whether bsdtar extracted everything but device nodes, which only root can create, and hard links to them.
@@ -1143,8 +1153,6 @@ impl Job {
     /// a file is extracted. 7zz writes to `errors` when that fails, before the next name.
     fn watch(&self, mut stdout: impl Read, log: Option<Log>, errors: &File) {
         let (mut buf, mut text, mut current) = ([0; 4096], Vec::new(), None);
-        let start = self.permille.load(Relaxed);
-        let share = if self.read_again.load(Relaxed) { 500 } else { 1000 } - start;
         while let Ok(n @ 1..) = stdout.read(&mut buf) {
             for b in &buf[..n] {
                 match b {
@@ -1164,7 +1172,7 @@ impl Job {
                     b'%' => {
                         let number = std::str::from_utf8(&text).ok().and_then(|t| t.trim().parse::<u32>().ok());
                         if let Some(number @ ..=100) = number {
-                            self.permille.fetch_max(start + number * share / 100, Relaxed);
+                            self.permille.fetch_max(number * 10, Relaxed);
                         }
                         text.push(b'%');
                     }
@@ -1268,42 +1276,6 @@ fn unsupported(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
-/// The list file that selects `names` for bsdtar or 7zz, and arguments for those that can't be in it.
-fn list_names(names: &[&OsString], tar: bool) -> (Vec<u8>, Vec<OsString>) {
-    let mut list = Vec::new();
-    let (mut args, mut args_size) = (Vec::new(), 0);
-    let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
-    for name in names {
-        // bsdtar extracts everything below a listed name, and is slow with a long list.
-        if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
-            continue;
-        }
-        // 7zz also splits the list at `\r`.
-        if !tar && name.as_bytes().contains(&b'\r') {
-            let mut arg = OsString::from("-i!");
-            arg.push(name);
-            // The system limits the arguments to 2 MiB. `missing` finds what is left out.
-            args_size += arg.len() + 9;
-            if args_size < 1 << 20 {
-                args.push(arg);
-            }
-            continue;
-        }
-        // 7zz trims unquoted names.
-        if !tar {
-            list.push(b'"');
-        }
-        for b in name.as_bytes() {
-            if tar && b"*?[]$\\".contains(b) {
-                list.push(b'\\');
-            }
-            list.push(*b);
-        }
-        list.extend(if tar { &b"\0"[..] } else { b"\"\n" });
-    }
-    (list, args)
-}
-
 /// 7zz succeeds when no name matches. It lists names with a newline differently.
 fn check_extracted(dest: &Path) -> Result<(), String> {
     if fs::read_dir(dest).map_err(|e| e.to_string())?.next().is_none() {
@@ -1312,7 +1284,6 @@ fn check_extracted(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Sets the times of `path` itself, also when it is a symlink.
 fn set_times(path: &Path, meta: &fs::Metadata) {
     let time = |tv_sec, tv_nsec| Timespec { tv_sec, tv_nsec };
     let times = Timestamps {
@@ -1323,23 +1294,26 @@ fn set_times(path: &Path, meta: &fs::Metadata) {
     let _ = utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW);
 }
 
-/// Creates the symlink `path` in `root`, a real path. Fails when something is there, or a folder above it is a symlink.
+/// Creates the symlink `path` in `root`, a real path, in place of the empty file 7zz leaves. Never replaces anything else,
+/// or goes through another symlink.
 fn create_link(root: &Path, path: &Path, target: &[u8], mtime: SystemTime) -> io::Result<()> {
     let parent = root.join(path.parent().unwrap_or(Path::new("")));
-    if parent.canonicalize()? != parent {
-        return Err(io::Error::other("Its folder is a symbolic link"));
-    }
-    let parent_meta = parent.symlink_metadata()?;
     let path = root.join(path);
+    let (dir_meta, meta) = (parent.symlink_metadata()?, path.symlink_metadata()?);
+    // Windows symlinks have other contents, with zeros.
+    let valid = !target.is_empty() && !target.contains(&0);
+    // A hard link to the symlink got the empty file instead.
+    let placeholder = meta.is_file() && meta.len() == 0 && meta.nlink() == 1;
+    if !valid || !placeholder || parent.canonicalize()? != parent {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    fs::remove_file(&path)?;
     symlink(OsStr::from_bytes(target), &path)?;
-    let seconds = |t: SystemTime| match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(e) => -(e.duration().as_secs() as i64),
-    };
-    let time = Timespec { tv_sec: seconds(mtime), tv_nsec: 0 };
+    let seconds = mtime.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let time = Timespec { tv_sec: seconds as i64, tv_nsec: 0 };
     let times = Timestamps { last_access: time, last_modification: time };
     let _ = utimensat(CWD, &path, &times, AtFlags::SYMLINK_NOFOLLOW);
-    set_times(&parent, &parent_meta);
+    set_times(&parent, &dir_meta);
     Ok(())
 }
 
@@ -1552,106 +1526,106 @@ mod tests {
     }
 
     #[test]
-    fn relative_symlinks() {
-        let tmp = std::env::temp_dir().join(format!("8zip-relative-{}", std::process::id()));
+    fn refused_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("8zip-refused-{}", std::process::id()));
         let src = tmp.join("src");
         fs::create_dir_all(src.join("dir/sub")).unwrap();
         fs::write(src.join("a"), "a").unwrap();
-        let links = [("dir/b", "../a"), ("dir/c", "b"), ("dir/sub/d", "../../a"), ("dir/sub/e", ".."), ("f", "dir/c")];
+        fs::write(src.join("z"), "z").unwrap();
+        let links = [
+            ("dir/b", "../a"),
+            ("dir/c", "b"),
+            ("dir/sub/d", "../../a"),
+            ("dir/sub/e : f", ".. : /a"),
+            ("f", "dir/c"),
+            ("out", "../../outside"),
+            // 7zz accepts these, but can't select the second.
+            ("ok", "a"),
+            ("dir/line\nbreak", "sub"),
+        ];
         for (name, target) in links {
             symlink(target, src.join(name)).unwrap();
         }
-        let pack = "7zz a -bso0 -snl ../t.7z . && 7zz a -bso0 -snl ../t.zip . &&
-            7zz a -bso0 -snl -psecret ../secret.7z . && bsdtar -cf ../t.cpio --format newc a dir f";
+        let pack = "touch -hd 2001-01-01 dir/b && touch -d 2001-01-01 dir && 7zz a -bso0 -snl ../t.7z . &&
+            7zz a -bso0 -snl ../t.zip . && 7zz a -bso0 -snl -psecret ../secret.7z . && bsdtar -cf ../t.cpio --format newc *";
         assert!(Command::new("sh").arg("-c").arg(pack).current_dir(&src).status().unwrap().success());
-        for name in ["t.7z", "t.zip", "t.cpio", "secret.7z"] {
+        for name in ["t.7z", "t.zip", "secret.7z", "t.cpio"] {
             let a = Archive::open(&tmp.join(name), "").unwrap();
-            let dest = tmp.join(format!("{name}-out"));
-            assert_eq!(Job::default().extract(&a.path, &a.entries, &dest, "secret"), Ok(()), "{name}");
-            for (link, target) in links {
-                assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name}");
-            }
-            // Only links.
-            let dest = tmp.join(format!("{name}-selected"));
-            let selected = a.below(&["dir/c".into(), "f".into()]);
-            assert_eq!(Job::default().extract(&a.path, &selected, &dest, "secret"), Ok(()), "{name}");
-            assert_eq!(fs::read_link(dest.join("f")).unwrap().as_os_str(), "dir/c");
-            assert!(fs::read_link(dest.join("dir/c")).is_ok() && fs::symlink_metadata(dest.join("a")).is_err());
-            if name == "secret.7z" {
-                let dest = tmp.join("wrong");
-                let wrong = Job::default().extract(&a.path, &selected, &dest, "wrong");
-                assert_eq!(wrong.err().as_deref(), Some(WRONG_PASSWORD));
+            // For a drop target too, which gets no partial result.
+            let payload = Payload::new(tmp.join(format!("{name}-dragged")));
+            for (job, dest) in [
+                (Job::default(), tmp.join(format!("{name}-out"))),
+                (Job::serving(payload.clone()), payload.data.clone()),
+            ] {
+                assert_eq!(job.extract(&a.path, &a.entries, &dest, "secret"), Ok(()), "{name}");
+                assert!(["a", "z"].iter().all(|f| fs::read_to_string(dest.join(f)).unwrap() == *f));
+                for (link, target) in links {
+                    assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name} {link}");
+                }
+                for path in ["dir", "dir/b"] {
+                    let time = |dir: &Path| dir.join(path).symlink_metadata().unwrap().mtime();
+                    assert_eq!(time(&dest), time(&src), "{name} {path}");
+                }
             }
         }
         fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
-    fn symlinks_replace_nothing() {
+    fn refused_symlinks_replace_nothing() {
         let tmp = std::env::temp_dir().join(format!("8zip-replace-{}", std::process::id()));
-        for dir in ["one", "two", "root/real", "outside"] {
+        for dir in ["one", "two/dir", "root/real", "outside"] {
             fs::create_dir_all(tmp.join(dir)).unwrap();
         }
-        fs::write(tmp.join("one/x"), "file").unwrap();
-        symlink("target", tmp.join("two/x")).unwrap();
-        symlink("target", tmp.join("two/y")).unwrap();
-        let pack =
-            "bsdtar -cf t.cpio --format newc -C two x y && bsdtar -cf twice.cpio --format newc -C one x -C ../two x";
+        fs::write(tmp.join("one/x"), "").unwrap();
+        symlink("../a", tmp.join("two/x")).unwrap();
+        symlink("../outside", tmp.join("two/dir/link")).unwrap();
+        fs::hard_link(tmp.join("two/dir/link"), tmp.join("two/moved")).unwrap();
+        // An empty file after a symlink with the same name, and a hard link that moves a symlink.
+        let pack = "bsdtar -cf twice.cpio --format newc -C two x -C ../one x && bsdtar -cf t.ova -C two dir moved";
         assert!(Command::new("sh").arg("-c").arg(pack).current_dir(&tmp).status().unwrap().success());
-        let a = Archive::open(&tmp.join("t.cpio"), "").unwrap();
-        let links: Vec<&Entry> = a.entries.iter().collect();
-        let dest = tmp.join("one");
-        let error = Job::default().create_links(&a.path, &links, &dest, "").unwrap_err();
-        assert!(error.contains("x: "), "{error}");
-        assert_eq!(fs::read_to_string(dest.join("x")).unwrap(), "file");
-        assert_eq!(fs::read_link(dest.join("y")).unwrap().as_os_str(), "target");
-        // The archive has both: 7zz extracts the last one.
-        let a = Archive::open(&tmp.join("twice.cpio"), "").unwrap();
-        let dest = tmp.join("twice");
-        Job::default().extract(&a.path, &a.entries, &dest, "").unwrap();
-        assert_eq!(fs::read_link(dest.join("x")).unwrap().as_os_str(), "target");
+        for (name, file) in [("twice.cpio", "x"), ("t.ova", "moved")] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            let dest = tmp.join(format!("{name}-out"));
+            assert!(Job::keeping().extract(&a.path, &a.entries, &dest, "").is_err(), "{name}");
+            assert!(fs::symlink_metadata(dest.join(file)).unwrap().is_file(), "{name}");
+        }
 
         let root = tmp.join("root").canonicalize().unwrap();
         symlink("../outside", root.join("link")).unwrap();
-        let create = |path: &str| create_link(&root, Path::new(path), b"target", SystemTime::now());
-        assert!(create("link/a").is_err() && create("link").is_err() && create("real").is_err());
-        assert!(create("real/a").is_ok() && create("real/a/b").is_err());
-        assert_eq!(fs::read_dir(tmp.join("outside")).unwrap().count(), 0);
-        assert_eq!(fs::read_link(root.join("link")).unwrap().as_os_str(), "../outside");
+        for (file, text) in [("outside/empty", ""), ("root/real/empty", ""), ("root/real/full", "text")] {
+            fs::write(tmp.join(file), text).unwrap();
+        }
+        let create = |path: &str, target: &[u8]| create_link(&root, Path::new(path), target, SystemTime::now());
+        for path in ["link/empty", "link", "real", "real/full", "real/none"] {
+            assert!(create(path, b"target").is_err(), "{path}");
+        }
+        assert!(create("real/empty", b"a\0").is_err() && create("real/empty", b"target").is_ok());
+        assert!(fs::symlink_metadata(tmp.join("outside/empty")).unwrap().is_file());
         fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
-    fn unexpected_link_targets() {
-        let read = |job: &Job, script: &str| job.read_links(Command::new("sh").args(["-c", script]), 3, "");
-        let job = Job::default();
-        assert_eq!(read(&job, "printf abc"), Ok(Some(b"abc".to_vec())));
-        for script in ["printf ab", "printf abcd", "yes", "printf abc; exit 2"] {
-            assert_eq!(read(&job, script), Ok(None), "{script}");
-        }
-        // Cancelled.
-        job.cancel();
-        let start = Instant::now();
-        assert_eq!(read(&job, "exec sleep 20"), Ok(None));
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
-
-    /// `moved` would lead out of the extracted files, and a hard link through it to any file.
-    #[test]
-    fn hard_link_to_symlink() {
-        let tmp = std::env::temp_dir().join(format!("8zip-moved-{}", std::process::id()));
-        fs::create_dir_all(tmp.join("src/dir")).unwrap();
-        symlink("../outside", tmp.join("src/dir/link")).unwrap();
-        fs::hard_link(tmp.join("src/dir/link"), tmp.join("src/moved")).unwrap();
-        let path = tmp.join("t.ova");
-        let mut tar = Command::new("bsdtar");
-        tar.arg("-C").arg(tmp.join("src")).arg("-cf").arg(&path).args(["dir", "moved"]);
-        assert!(tar.status().unwrap().success());
+    fn symlinks_in_damaged_archive() {
+        let tmp = std::env::temp_dir().join(format!("8zip-damaged-links-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("a"), "a").unwrap();
+        fs::write(tmp.join("z"), vec![b'z'; 1 << 20]).unwrap();
+        symlink("a", tmp.join("link")).unwrap();
+        symlink("../a", tmp.join("refused")).unwrap();
+        // One solid block, stored.
+        let mut add = Command::new("7zz");
+        add.args(["a", "-bso0", "-snl", "-mx0", "-ms=on", "t.7z", "a", "link", "refused", "z"]).current_dir(&tmp);
+        assert!(add.status().unwrap().success());
+        let path = tmp.join("t.7z");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[1 << 19] ^= 1;
+        fs::write(&path, bytes).unwrap();
         let a = Archive::open(&path, "").unwrap();
-        let dest = tmp.join("out");
-        assert!(Job::keeping().extract(&a.path, &a.entries, &dest, "secret").is_err());
-        assert_eq!(fs::read_link(dest.join("dir/link")).unwrap().as_os_str(), "../outside");
-        assert!(fs::read_link(dest.join("moved")).is_err());
+        let (job, dest) = (Job::keeping(), tmp.join("out"));
+        assert!(job.extract(&a.path, &a.entries, &dest, "").is_err() && job.partial());
+        assert_eq!(fs::read_link(dest.join("link")).unwrap().as_os_str(), "a");
+        assert_eq!(fs::read_to_string(dest.join("a")).unwrap(), "a");
         fs::remove_dir_all(tmp).unwrap();
     }
 
