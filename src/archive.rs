@@ -471,15 +471,32 @@ impl Job {
             Stdio::piped()
         } else {
             let file = File::open(path).map_err(|e| e.to_string())?;
-            *self.input.lock().unwrap() = Some(file.try_clone().map_err(|e| e.to_string())?);
+            // An extraction that lists the archive keeps its own progress.
+            if self.started.lock().unwrap().is_none() {
+                *self.input.lock().unwrap() = Some(file.try_clone().map_err(|e| e.to_string())?);
+            }
             file.into()
         };
         let cmd = cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
-        let stdin = child.stdin.take();
-        let output = std::thread::spawn(move || child.wait_with_output());
+        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        *self.child.lock().unwrap() = Some(child);
+        if self.is_cancelled() {
+            self.cancel();
+        }
+        let read = |mut pipe: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                pipe.read_to_end(&mut text).map(|_| text)
+            })
+        };
+        let (stdout, stderr) = (read(Box::new(stdout)), read(Box::new(stderr)));
         let fed = stdin.zip(kind).map_or(Ok(()), |(stdin, kind)| self.feed_decompressed(stdin, path, kind));
-        let out = output.join().unwrap().map_err(|e| e.to_string())?;
+        // End when the tool exits: waiting for that with the lock held would block `cancel`.
+        let (stdout, stderr) = (stdout.join().unwrap(), stderr.join().unwrap());
+        let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
+        let (stdout, stderr) = (stdout.map_err(|e| e.to_string())?, stderr.map_err(|e| e.to_string())?);
+        let out = Output { status, stdout, stderr };
         fed?;
         if out.status.success() { Ok(out) } else { Err(error_text(&out.stderr)) }
     }
@@ -708,11 +725,52 @@ impl Job {
         if status.success() {
             return Ok(());
         }
-        if tar && only_devices_failed(archive, &errors) {
+        // No code means it was killed before it could extract everything.
+        if tar && status.code() == Some(1) && self.only_devices_failed(archive, &errors) {
             return Ok(());
         }
         let _ = reported.rewind().and_then(|()| reported.read_to_end(&mut errors));
         Err(error_text(&errors))
+    }
+
+    /// Whether bsdtar extracted everything but device nodes, which only root can create, and hard links to them.
+    fn only_devices_failed(&self, archive: &Path, errors: &[u8]) -> bool {
+        let find = |line: &[u8], text: &[u8]| line.windows(text.len()).position(|w| w == text);
+        let mut failed = Vec::new();
+        for line in errors.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            if line.starts_with(b"bsdtar: Error exit delayed") || line.starts_with(b"bsdtar: Removing leading ") {
+                continue;
+            }
+            let link = b": Hard-link target '";
+            if let Some(i) = find(line, b": Can't create '") {
+                failed.push(clean(&unescape(&line[..i])));
+            } else if let Some(target) = find(line, link).map(|i| &line[i + link.len()..])
+                && let Some(end) = find(target, b"' does not exist")
+            {
+                failed.push(clean(&unescape(&target[..end])));
+            } else {
+                return false;
+            }
+        }
+        if failed.is_empty() {
+            return false;
+        }
+        // Other files can fail like this too, such as symlinks on FAT.
+        let mut list = Command::new("bsdtar");
+        let Ok(out) = self.read_tar(list.args(["-cPf", "-", "--format=mtree", "@-"]), archive) else {
+            return false;
+        };
+        let (mut devices, mut others) = (HashSet::new(), false);
+        for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")) {
+            let mut words = line.split(|b| *b == b' ');
+            let name = words.next().unwrap_or_default();
+            if words.any(|w| w == b"type=char" || w == b"type=block") {
+                devices.insert(clean(&unescape(name)));
+            } else {
+                others = true;
+            }
+        }
+        others && failed.iter().all(|f| devices.contains(f))
     }
 
     /// Like `feed`, but 7zz decompresses the archive of type `kind`, and checks it.
@@ -820,46 +878,6 @@ impl Job {
             }
         }
     }
-}
-
-/// Whether bsdtar extracted everything but device nodes, which only root can create, and hard links to them.
-fn only_devices_failed(archive: &Path, errors: &[u8]) -> bool {
-    let find = |line: &[u8], text: &[u8]| line.windows(text.len()).position(|w| w == text);
-    let mut failed = Vec::new();
-    for line in errors.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        if line.starts_with(b"bsdtar: Error exit delayed") || line.starts_with(b"bsdtar: Removing leading ") {
-            continue;
-        }
-        let link = b": Hard-link target '";
-        if let Some(i) = find(line, b": Can't create '") {
-            failed.push(clean(&unescape(&line[..i])));
-        } else if let Some(target) = find(line, link).map(|i| &line[i + link.len()..])
-            && let Some(end) = find(target, b"' does not exist")
-        {
-            failed.push(clean(&unescape(&target[..end])));
-        } else {
-            return false;
-        }
-    }
-    if failed.is_empty() {
-        return false;
-    }
-    // Other files can fail like this too, such as symlinks on FAT.
-    let mut list = Command::new("bsdtar");
-    let Ok(out) = Job::default().read_tar(list.args(["-cPf", "-", "--format=mtree", "@-"]), archive) else {
-        return false;
-    };
-    let (mut devices, mut others) = (HashSet::new(), false);
-    for line in out.stdout.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")) {
-        let mut words = line.split(|b| *b == b' ');
-        let name = words.next().unwrap_or_default();
-        if words.any(|w| w == b"type=char" || w == b"type=block") {
-            devices.insert(clean(&unescape(name)));
-        } else {
-            others = true;
-        }
-    }
-    others && failed.iter().all(|f| devices.contains(f))
 }
 
 /// Moves what was extracted into the temporary directory `tmp` next to it, and removes `tmp`. A single item moves as it
@@ -1654,6 +1672,29 @@ mod tests {
     }
 
     #[test]
+    fn cancel_listing() {
+        let tmp = std::env::temp_dir().join(format!("8zip-cancel-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("file"), "text").unwrap();
+        // 7zz decompresses the second.
+        for (name, option) in [("t.tar", "-cf"), ("t.tar.bz2", "-cjf")] {
+            let mut pack = Command::new("bsdtar");
+            assert!(pack.args([option, name, "file"]).current_dir(&tmp).status().unwrap().success());
+            let (job, path, started) = (Job::default(), tmp.join(name), Instant::now());
+            std::thread::scope(|s| {
+                let listing = s.spawn(|| job.read_tar(Command::new("sleep").arg("60"), &path));
+                while job.child.lock().unwrap().is_none() && !listing.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                job.cancel();
+                assert!(listing.join().unwrap().is_err(), "{name}");
+            });
+            assert!(started.elapsed().as_secs() < 30, "{name}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn device_nodes() {
         let tmp = std::env::temp_dir().join(format!("8zip-devices-{}", std::process::id()));
         fs::create_dir_all(&tmp).unwrap();
@@ -1683,9 +1724,9 @@ mod tests {
         Job::serving(payload.clone()).extract(&path, &a.entries, &payload.data, "").unwrap();
         assert_eq!(fs::read_to_string(payload.data.join("top/z")).unwrap(), "text");
         // A hard link to a device, which bsdtar can't pack.
-        let header = |name: &str, kind: u8, target: &str| {
+        let header = |name: &str, kind: u8, target: &str, size: &str| {
             let mut h = [0; 512];
-            let fields = [(0, name), (100, "0000644"), (124, "00000000000"), (148, "        "), (157, target)];
+            let fields = [(0, name), (100, "0000644"), (124, size), (148, "        "), (157, target)];
             for (at, text) in fields.into_iter().chain([(257, "ustar\x0000"), (329, "0000001")]) {
                 h[at..at + text.len()].copy_from_slice(text.as_bytes());
             }
@@ -1695,12 +1736,27 @@ mod tests {
             h
         };
         let linked = tmp.join("linked.tar");
-        let headers = [header("top/dev", b'3', ""), header("top/link", b'1', "top/dev")].concat();
+        let headers = [header("top/dev", b'3', "", "0"), header("top/link", b'1', "top/dev", "0")].concat();
         fs::write(&linked, [headers, fs::read(&path).unwrap()].concat()).unwrap();
         let dest = tmp.join("linked");
         Job::default().extract(&linked, &[], &dest, "").unwrap();
         assert_eq!(fs::read_to_string(dest.join("top/z")).unwrap(), "text");
         assert!(!dest.join("top/link").exists());
+        // bsdtar is killed after it failed to create a device. The file is sparse, and too large to be extracted before.
+        let killed = tmp.join("killed.tar");
+        let large = header("large", b'0', "", "40000000000"); // 4 GiB
+        fs::write(&killed, [header("dev", b'3', "", "0"), large].concat()).unwrap();
+        File::options().write(true).open(&killed).unwrap().set_len((4 << 30) + 2048).unwrap();
+        let (job, dest) = (Job::default(), tmp.join("killed"));
+        std::thread::scope(|s| {
+            let extraction = s.spawn(|| job.extract(&killed, &[], &dest, ""));
+            while !dest.join("large").exists() && !extraction.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            job.child.lock().unwrap().as_mut().unwrap().kill().unwrap();
+            assert!(extraction.join().unwrap().is_err());
+        });
+        assert!(!dest.exists());
         // Nothing else to extract.
         let path = pack("only.tar", &format!("./null {device}"));
         assert!(Job::default().extract(&path, &[], &tmp.join("only"), "").is_err());
