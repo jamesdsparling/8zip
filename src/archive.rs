@@ -241,6 +241,18 @@ fn is_first_part(first: &[u8], later: &[u8]) -> bool {
     !is_later_part(first.as_bytes()) && first.split("\n\n").any(|block| Some(file(block)) == wanted)
 }
 
+/// The error when a part of the split RAR at `path` is missing. 7zz names it only in the archive's properties, which `-ba`
+/// leaves out.
+fn missing_part(path: &Path, password: &str) -> Option<String> {
+    let mut cmd = Command::new("7zz");
+    let out = output(cmd.args(["l", "-spd", "-slt", "-sccUTF-8", "--"]).arg(path), password).ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The entries follow.
+    let mut properties = text.lines().take_while(|l| *l != "----------");
+    let name = properties.find_map(|l| l.strip_prefix("ERROR = Missing volume : "))?;
+    Some(format!("{name} is missing. All parts of a split archive must be in the same folder"))
+}
+
 /// For a RAR volume after the first, changes `path` to the first one and lists that, if it is there and intact.
 fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
     let list =
@@ -260,7 +272,7 @@ fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, String> {
     }
     let path: &Path = path;
     if !out.status.success() {
-        return Err(error_text(&out.stderr));
+        return Err(missing_part(path, password).unwrap_or_else(|| error_text(&out.stderr)));
     }
     // Names may not be UTF-8, so each byte becomes a character of its own.
     let decode = |bytes: &[u8]| bytes.iter().map(|b| char::from(*b)).collect::<String>();
@@ -2297,6 +2309,9 @@ mod tests {
         assert!(zip.status.success());
         assert_eq!(Archive::open(&tmp.join("x.part2.rar"), "").err().as_deref(), Some(LATER_PART));
         fs::write(tmp.join("x.part1.rar"), one).unwrap();
+        fs::write(tmp.join("m.part1.rar"), one).unwrap();
+        let error = Archive::open(&tmp.join("m.part1.rar"), "").err().unwrap();
+        assert!(error.starts_with("m.part2.rar is missing. "), "{error}");
         let a = Archive::open(&tmp.join("x.part2.rar"), "").unwrap();
         assert_eq!(a.path, tmp.join("x.part1.rar"));
         Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").unwrap();
