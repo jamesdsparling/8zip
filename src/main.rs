@@ -451,12 +451,15 @@ impl Window {
 
     fn add_drag(self: &Rc<Self>, widget: &gtk::Box, cell: &gtk::ListItem) {
         let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
+        // GTK starts no drag just after the press, so a quick one would draw a selection rectangle instead.
+        let view = self.view.clone();
+        source.connect_begin(move |_, _| view.set_enable_rubberband(false));
+        let view = self.view.clone();
+        source.connect_end(move |_, _| view.set_enable_rubberband(true));
         let dragged: Dragged = Rc::default();
         let (this, cell, d) = (self.clone(), cell.downgrade(), dragged.clone());
-        source.connect_prepare(move |source, _, _| {
+        source.connect_prepare(move |_, _, _| {
             let cell = cell.upgrade()?;
-            // Otherwise the list draws a selection rectangle during the drag.
-            source.set_state(gtk::EventSequenceState::Claimed);
             if !cell.is_selected() {
                 this.selection.select_item(cell.position(), true);
             }
