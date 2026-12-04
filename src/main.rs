@@ -856,6 +856,8 @@ impl Window {
                 }
                 extract_here = false;
             }
+            this.loading.set_opacity(0.0);
+            this.loading.set_fraction(0.0);
             this.stack.set_visible_child_name("loading");
             let job = Arc::new(Job::default());
             let (j, bar) = (job.clone(), this.loading.clone());

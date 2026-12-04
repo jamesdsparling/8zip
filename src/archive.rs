@@ -392,6 +392,9 @@ impl Log {
     }
 }
 
+/// What bsdtar prints when it skips an entry with a damaged header. Version 3.8.9 still exits with 0 then.
+const SKIPPED: &[u8] = b"bsdtar: Retrying...\n";
+
 /// A running extraction or listing, shared between its worker thread and the UI.
 #[derive(Default)]
 pub struct Job {
@@ -642,6 +645,10 @@ impl Job {
                 };
                 text.extend_from_slice(error);
                 text.push(b'\n');
+                // Also stops bsdtar, which would print this for every 512 bytes until the next header.
+                if text.ends_with(SKIPPED) {
+                    break;
+                }
             }
             text
         });
@@ -660,6 +667,9 @@ impl Job {
         let mut errors = errors.join().unwrap_or_default();
         let status = self.child.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         fed?;
+        if errors.ends_with(SKIPPED) {
+            return Err("The archive is damaged".into());
+        }
         if status.success() {
             return Ok(());
         }
@@ -1175,6 +1185,36 @@ mod tests {
             let out = format!("{kind}-bad");
             assert!(extract(&out).is_err(), "{kind}");
             assert!(!tmp.join(out).exists(), "{kind}");
+        }
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn damaged_header() {
+        let tmp = std::env::temp_dir().join(format!("8zip-header-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("d")).unwrap();
+        for name in ["one", "two", "three"] {
+            fs::write(tmp.join("d").join(name), name).unwrap();
+        }
+        let tar = |args: &[&str]| {
+            let status = Command::new("bsdtar").args(args).current_dir(&tmp).status();
+            assert!(status.unwrap().success());
+        };
+        tar(&["-c", "--format", "ustar", "-f", "t.tar", "d/one", "d/two", "d/three"]);
+        let entries = Archive::open(&tmp.join("t.tar"), "").unwrap().entries;
+        let mut contents = fs::read(tmp.join("t.tar")).unwrap();
+        // The header of the second file.
+        contents[1024] ^= 1;
+        fs::write(tmp.join("t.tar"), contents).unwrap();
+        tar(&["-cz", "--format", "raw", "-f", "t.tar.gz", "t.tar"]);
+        for name in ["t.tar", "t.tar.gz"] {
+            for (entries, serve) in [(&entries[..], false), (&entries, true), (&[], false)] {
+                let dest = tmp.join("out");
+                let job = if serve { Job::serving(Payload::new(dest.clone())) } else { Job::default() };
+                let result = job.extract(&tmp.join(name), entries, &dest, "");
+                assert_eq!(result, Err("The archive is damaged".into()), "{name}, {} entries", entries.len());
+                assert!(!dest.exists());
+            }
         }
         remove_tree(&tmp).unwrap();
     }
