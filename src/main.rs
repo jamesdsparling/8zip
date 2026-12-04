@@ -1,6 +1,6 @@
 use adw::prelude::*;
 use eightzip::{
-    archive::{Archive, Job, WRONG_PASSWORD, place},
+    archive::{Archive, Job, WRONG_PASSWORD, is_tar, place},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
 };
 use gtk::{gdk, gio, glib};
@@ -1037,8 +1037,9 @@ impl Window {
         payload: Option<&Arc<Payload>>,
     ) -> Result<(), Option<String>> {
         let job = Arc::new(payload.cloned().map_or_else(Job::default, Job::serving));
-        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them.
-        let everything = paths.is_empty() && payload.is_none();
+        // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
+        // tar archives the list leaves out device nodes.
+        let everything = paths.is_empty() && payload.is_none() && !is_tar(&archive.path);
         let entries = if everything { Vec::new() } else { archive.below(paths) };
         let path = archive.path.clone();
         let what = match paths {

@@ -42,7 +42,7 @@ pub struct Archive {
     pub password: RefCell<String>,
 }
 
-fn is_tar(path: &Path) -> bool {
+pub fn is_tar(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let is = |e: &str| name.ends_with(e);
     [".tar", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".tlz", ".taz"].into_iter().any(is)
@@ -442,7 +442,7 @@ impl Job {
     pub fn result(&self) -> Option<Result<(), String>> {
         self.result.lock().unwrap().clone()
     }
-    /// What a successful extraction left out, because 7zz can't select a name with a newline.
+    /// What a successful extraction left out, because 7zz can't select names with a line break reliably.
     pub fn missing(&self) -> Vec<PathBuf> {
         self.missing.lock().unwrap().clone()
     }
@@ -560,18 +560,22 @@ impl Job {
     ) -> Result<(), String> {
         let tar = is_tar(archive);
         let mut list = Vec::new();
-        let mut args = Vec::new();
+        let (mut args, mut args_size) = (Vec::new(), 0);
         let all: HashSet<&OsStr> = names.iter().map(|n| n.as_os_str()).collect();
         for name in names {
             // bsdtar extracts everything below a listed name, and is slow with a long list.
             if tar && Path::new(name).ancestors().skip(1).any(|a| all.contains(a.as_os_str())) {
                 continue;
             }
-            // 7zz refuses a list with names that aren't UTF-8, and splits lines at `\r` too.
-            if !tar && (name.to_str().is_none() || name.as_bytes().contains(&b'\r')) {
+            // 7zz also splits the list at `\r`.
+            if !tar && name.as_bytes().contains(&b'\r') {
                 let mut arg = OsString::from("-i!");
                 arg.push(name);
-                args.push(arg);
+                // The system limits the arguments to 2 MiB. `missing` finds what is left out.
+                args_size += arg.len() + 9;
+                if args_size < 1 << 20 {
+                    args.push(arg);
+                }
                 continue;
             }
             // 7zz trims unquoted names.
@@ -620,7 +624,8 @@ impl Job {
                     "-spd",
                     "-bsp1",
                     if log.is_some() { "-bb1" } else { "-bso0" },
-                    "-scsUTF-8",
+                    // Still reads the list as UTF-8 here, but unlike `-scsUTF-8` accepts other bytes.
+                    "-scsWIN",
                     "-sccUTF-8",
                 ])
                 .args(args)
@@ -907,10 +912,12 @@ fn unsupported(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
-/// The `entries` that were not extracted to `dest`. 7zz lists a newline in a name as `_`, so only those can be missing.
+/// The `entries` that were not extracted to `dest`. 7zz lists a newline in a name as `_`, and only some
+/// names with `\r` fit in its arguments, so only those can be missing.
 fn missing(entries: &[Entry], dest: &Path) -> Vec<PathBuf> {
     let absent = |p: &&PathBuf| {
-        let odd = p.as_os_str().as_bytes().contains(&b'_') && !p.components().any(|c| c == Component::ParentDir);
+        let odd = p.as_os_str().as_bytes().iter().any(|b| b"_\r".contains(b))
+            && !p.components().any(|c| c == Component::ParentDir);
         odd && fs::symlink_metadata(dest.join(p)).is_err()
     };
     let mut missing: Vec<PathBuf> = entries.iter().map(|e| &e.item.path).filter(absent).cloned().collect();
@@ -1131,6 +1138,31 @@ mod tests {
             assert_eq!(missing, [Path::new("new_line")], "{archive}");
             assert!(dest.join("ok_1").exists() && dest.join("dir/new\nline").exists(), "{archive}");
         }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn many_odd_names() {
+        let tmp = std::env::temp_dir().join(format!("8zip-many-{}", std::process::id()));
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("ok"), "ok").unwrap();
+        // Both kinds are too long together for arguments.
+        for i in 0..10_000 {
+            let name = format!("{i}{:-<220}", "");
+            fs::write(src.join(OsString::from_vec([name.as_bytes(), b"\xe9"].concat())), "").unwrap();
+            fs::write(src.join(format!("{name}\r")), "").unwrap();
+        }
+        let mut pack = Command::new("7zz");
+        pack.args(["a", "-bso0", "-mx0", "../t.zip", "."]).current_dir(&src);
+        assert!(pack.status().unwrap().success());
+        let a = Archive::open(&tmp.join("t.zip"), "").unwrap();
+        let (job, dest) = (Job::default(), tmp.join("out"));
+        job.extract(&a.path, &a.entries, &dest, "").unwrap();
+        assert_eq!(fs::read_to_string(dest.join("ok")).unwrap(), "ok");
+        let missing = job.missing();
+        assert!(!missing.is_empty() && missing.iter().all(|p| p.as_os_str().as_bytes().ends_with(b"\r")));
+        assert_eq!(fs::read_dir(&dest).unwrap().count() + missing.len(), a.entries.len());
         fs::remove_dir_all(tmp).unwrap();
     }
 
