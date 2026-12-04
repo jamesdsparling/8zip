@@ -49,8 +49,23 @@ fn is_tar(path: &Path) -> bool {
         || name.rsplit_once('.').is_some_and(|(stem, _)| stem.ends_with(".tar") && !is(".7z") && !is(".zip"))
 }
 
-/// How many threads 7zz gets to decompress an xz file; with fewer than 2, bsdtar is faster. Each thread reads a
-/// block ahead, which costs memory and makes the progress too optimistic, so large blocks get fewer threads.
+/// The type of a compressed tar archive that 7zz has to decompress, as bsdtar doesn't check the gzip checksum, and can
+/// miss the last one of the others: it stops reading at the end-of-archive marker.
+fn compression(path: &Path) -> Option<&'static str> {
+    let mut head = [0; 4];
+    File::open(path).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    match head {
+        [0x1f, 0x8b, ..] => Some("gzip"),
+        [b'B', b'Z', b'h', _] => Some("bzip2"),
+        [0xfd, b'7', b'z', b'X'] => Some("xz"),
+        // The second is a skippable frame, which pzstd starts with.
+        [0x28, 0xb5, 0x2f, 0xfd] | [0x50..=0x5f, 0x2a, 0x4d, 0x18] => Some("zstd"),
+        _ => None,
+    }
+}
+
+/// How many threads 7zz gets to decompress an xz file, at least 1. Each thread reads a block ahead, which costs memory
+/// and makes the progress too optimistic, so large blocks get fewer threads.
 fn xz_threads(path: &Path) -> u64 {
     let mut head = Vec::new();
     let read = File::open(path).and_then(|f| f.take(32).read_to_end(&mut head));
@@ -61,7 +76,7 @@ fn xz_threads(path: &Path) -> u64 {
     // The compressed and the uncompressed size: 7 bits per byte, lowest first, the last byte without the top bit.
     let size = head[14..].split_inclusive(|b| b & 0x80 == 0).nth(1);
     let size = size.map_or(u64::MAX, |n| n.iter().rev().fold(0, |v, b| v << 7 | (b & 0x7f) as u64));
-    ((150 << 20) / size.max(1)).min(6)
+    ((150 << 20) / size.max(1)).clamp(1, 6)
 }
 
 /// `./a//b` → `a/b`, and `/a` → `a`: the tools extract absolute names below the destination too.
@@ -597,9 +612,9 @@ impl Job {
             send_password(stdin, password);
             Ok(())
         } else {
-            match xz_threads(archive) {
-                threads @ 2.. => self.feed_xz(stdin, archive, threads),
-                _ => self.feed(stdin, archive),
+            match compression(archive) {
+                Some(kind) => self.feed_decompressed(stdin, archive, kind),
+                None => self.feed(stdin, archive),
             }
         };
         if let Some(stdout) = stdout {
@@ -615,27 +630,42 @@ impl Job {
         Err(error_text(&errors))
     }
 
-    /// Like `feed`, but 7zz decompresses: bsdtar does it on one thread.
-    fn feed_xz(&self, tar: ChildStdin, archive: &Path, threads: u64) -> Result<(), String> {
-        let mut xz = Command::new("7zz")
-            .args(["x", "-si", "-txz", "-so", &format!("-mmt={threads}")])
-            .stdin(Stdio::piped())
-            .stdout(tar)
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("7zz: {e}"))?;
-        let (stdin, mut stderr) = (xz.stdin.take().unwrap(), xz.stderr.take().unwrap());
-        *self.decompressor.lock().unwrap() = Some(xz);
+    /// Like `feed`, but 7zz decompresses the archive of type `kind`, and checks it.
+    fn feed_decompressed(&self, mut tar: ChildStdin, archive: &Path, kind: &str) -> Result<(), String> {
+        let mut cmd = Command::new("7zz");
+        cmd.args(["x", "-si", "-so", &format!("-t{kind}")]);
+        if kind == "xz" {
+            cmd.arg(format!("-mmt={}", xz_threads(archive)));
+        }
+        let cmd = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("7zz: {e}"))?;
+        let (stdin, mut stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let mut stderr = child.stderr.take().unwrap();
+        *self.decompressor.lock().unwrap() = Some(child);
         if self.is_cancelled() {
             self.cancel();
         }
+        let copy = std::thread::spawn(move || {
+            let copied = io::copy(&mut stdout, &mut tar);
+            drop(tar);
+            match copied {
+                // bsdtar stopped reading. 7zz still has to reach the checksum.
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => io::copy(&mut stdout, &mut io::sink()),
+                copied => copied,
+            }
+        });
         let fed = self.feed(stdin, archive);
+        let copied = copy.join().unwrap();
         // Ends when 7zz exits: waiting for that with the lock held would block `cancel`.
-        let _ = stderr.read_to_end(&mut Vec::new());
+        let mut errors = Vec::new();
+        let _ = stderr.read_to_end(&mut errors);
         let status = self.decompressor.lock().unwrap().as_mut().unwrap().wait().map_err(|e| e.to_string())?;
         fed?;
-        // 1 is a warning; no code means it was killed or bsdtar stopped reading, whose exit status says why.
-        if status.code().is_some_and(|c| c > 1) { Err("The archive is damaged".into()) } else { Ok(()) }
+        copied.map_err(|e| e.to_string())?;
+        // 1 is a warning; no code means it was killed before it could check everything. Padding after the compressed data
+        // is harmless, and 7zz reports a wrong checksum instead when there is one.
+        let padded = String::from_utf8_lossy(&errors).contains("There are some data after the end of the payload data");
+        if status.code().is_none_or(|c| c > 1) && !padded { Err("The archive is damaged".into()) } else { Ok(()) }
     }
 
     /// Streams the archive to the tool: progress is the share of the archive consumed.
@@ -817,7 +847,7 @@ mod tests {
             fs::write(&path, head).unwrap();
             xz_threads(&path)
         };
-        assert_eq!([1, 24, 48, 192].map(|mib| threads(0xc0, mib)), [6, 6, 3, 0]);
+        assert_eq!([1, 24, 48, 192].map(|mib| threads(0xc0, mib)), [6, 6, 3, 1]);
         assert_eq!(threads(0, 24), 1, "no sizes");
         fs::write(&path, "short").unwrap();
         assert_eq!(xz_threads(&path), 1);
@@ -1043,6 +1073,39 @@ mod tests {
         File::options().write(true).open(&a.path).unwrap().set_len(1 << 19).unwrap();
         assert!(Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").is_err());
         assert!(!tmp.join("out").exists());
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn damage_in_compressed_tar() {
+        let tmp = std::env::temp_dir().join(format!("8zip-damage-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        // Doesn't compress, so that changed bytes still decompress.
+        let mut random = vec![0; 300_000];
+        File::open("/dev/urandom").unwrap().read_exact(&mut random).unwrap();
+        fs::write(tmp.join("a"), random).unwrap();
+        let tar =
+            |args: &[&str]| assert!(Command::new("bsdtar").args(args).current_dir(&tmp).status().unwrap().success());
+        // With padding after the end-of-archive marker, so that bsdtar stops reading before the checksum.
+        tar(&["-cb", "1000", "-f", "t.tar", "a"]);
+        for (kind, flag) in [("gz", "-z"), ("bz2", "-j"), ("xz", "-J"), ("zst", "--zstd")] {
+            let path = tmp.join(format!("t.tar.{kind}"));
+            tar(&["-c", flag, "--format", "raw", "-f", &format!("t.tar.{kind}"), "t.tar"]);
+            let a = Archive::open(&path, "").unwrap();
+            let extract = |to: &str| Job::default().extract(&path, &a.entries, &tmp.join(to), "");
+            extract(&format!("{kind}-good")).unwrap();
+            let good = fs::read(&path).unwrap();
+            if kind == "gz" {
+                fs::write(&path, [&good[..], &[0; 1000]].concat()).unwrap();
+                extract("padded").unwrap();
+            }
+            let mut bad = good;
+            bad[150_000] ^= 1;
+            fs::write(&path, bad).unwrap();
+            let out = format!("{kind}-bad");
+            assert!(extract(&out).is_err(), "{kind}");
+            assert!(!tmp.join(out).exists(), "{kind}");
+        }
         remove_tree(&tmp).unwrap();
     }
 
