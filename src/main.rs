@@ -976,6 +976,28 @@ impl Window {
         true
     }
 
+    /// Asks whether to keep what was extracted from the archive at `path`, although that failed with `error`.
+    async fn confirm_keep(&self, path: &Path, error: &str) -> bool {
+        if !self.window.is_visible() {
+            return false;
+        }
+        // The error can hold names from the archive: last, so that they can't push the warning out of view.
+        let error: Vec<String> = error.lines().map(printable).collect();
+        let body = format!(
+            "“{}” could not be extracted completely. Some files may be missing or corrupt.\n\n{}",
+            printable(&path.file_name().unwrap_or_default().to_string_lossy()),
+            error.join("\n")
+        );
+        let dialog = adw::AlertDialog::builder()
+            .heading("Keep Extracted Files?")
+            .body(body)
+            .close_response("delete")
+            .default_response("delete")
+            .build();
+        dialog.add_responses(&[("delete", "_Delete"), ("keep", "_Keep")]);
+        dialog.choose_future(Some(&self.window)).await == "keep"
+    }
+
     /// Asks for the password of the archive at `path`. `None` when cancelled or the window is closed.
     async fn ask_password(&self, path: &Path, wrong: bool) -> Option<String> {
         if !self.window.is_visible() {
@@ -1038,7 +1060,8 @@ impl Window {
         }
     }
 
-    /// Runs one extraction and shows its progress. The error is `None` when cancelled.
+    /// Runs one extraction and shows its progress. When it fails, the user may keep what was extracted, which counts as
+    /// success. The error is `None` when there is nothing left to tell the user.
     async fn run(
         &self,
         archive: &Archive,
@@ -1047,7 +1070,7 @@ impl Window {
         password: &str,
         payload: Option<&Arc<Payload>>,
     ) -> Result<(), Option<String>> {
-        let job = Arc::new(payload.cloned().map_or_else(Job::default, Job::serving));
+        let job = Arc::new(payload.cloned().map_or_else(Job::keeping, Job::serving));
         // 7zz can't select every name, so don't list them when extracting everything. A drop target needs them, and for
         // tar archives the list leaves out device nodes.
         let everything = paths.is_empty() && payload.is_none() && !is_tar(&archive.path);
@@ -1078,8 +1101,8 @@ impl Window {
         cancel.connect_clicked(move |_| j.cancel());
 
         self.shared.running.set(self.shared.running.get() + 1);
-        let (worker, dest, password) = (job.clone(), dest.to_owned(), password.to_owned());
-        std::thread::spawn(move || worker.extract(&path, &entries, &dest, &password));
+        let (worker, to, password) = (job.clone(), dest.to_owned(), password.to_owned());
+        std::thread::spawn(move || worker.extract(&path, &entries, &to, &password));
         let result = loop {
             if let Some(result) = job.result() {
                 break result;
@@ -1090,6 +1113,23 @@ impl Window {
             glib::timeout_future(Duration::from_millis(100)).await;
         };
         self.jobs.remove(&row);
+        let mut result = result.map_err(|e| (!job.is_cancelled()).then_some(e));
+        if let Err(error) = &result
+            && job.partial()
+        {
+            // Without an error it was cancelled just after it failed.
+            let keep = match error {
+                Some(e) => self.confirm_keep(&archive.path, e).await,
+                None => false,
+            };
+            result = if keep {
+                Ok(())
+            } else {
+                let dest = dest.to_owned();
+                let _ = gio::spawn_blocking(move || remove_tree(&dest)).await;
+                Err(None)
+            };
+        }
         self.shared.running.set(self.shared.running.get() - 1);
         if let [first, rest @ ..] = &job.missing()[..] {
             let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
@@ -1098,7 +1138,7 @@ impl Window {
                 printable(&first.to_string_lossy())
             ));
         }
-        result.map_err(|e| (!job.is_cancelled()).then_some(e))
+        result
     }
 }
 

@@ -420,6 +420,9 @@ pub struct Job {
     started: Mutex<Option<Instant>>,
     result: Mutex<Option<Result<(), String>>>,
     missing: Mutex<Vec<PathBuf>>,
+    /// Whether a failed extraction leaves its files.
+    keep: bool,
+    partial: AtomicBool,
     /// Whether the archive is read again after this, so that progress stops halfway.
     read_again: AtomicBool,
     /// The archive, when a tool reads it directly: its position is the progress.
@@ -432,6 +435,10 @@ impl Job {
     /// Extracts to `payload.data`, where each file can be read once it is complete.
     pub fn serving(payload: Arc<Payload>) -> Self {
         Self { payload: Some(payload), ..Self::default() }
+    }
+    /// Leaves the files of an extraction that fails: see `partial`.
+    pub fn keeping() -> Self {
+        Self { keep: true, ..Self::default() }
     }
     pub fn fraction(&self) -> f64 {
         if let Some(file) = &mut *self.input.lock().unwrap() {
@@ -453,6 +460,10 @@ impl Job {
     /// What a successful extraction left out, because 7zz can't select names with a line break reliably.
     pub fn missing(&self) -> Vec<PathBuf> {
         self.missing.lock().unwrap().clone()
+    }
+    /// Whether a failed extraction left files in its directory, for the caller to keep or remove.
+    pub fn partial(&self) -> bool {
+        self.partial.load(Relaxed)
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
@@ -510,18 +521,22 @@ impl Job {
     }
 
     /// Extracts `entries` (everything when empty) into the new directory `dest`; refuses an existing one, so nothing is
-    /// ever overwritten. Blocks until finished. On failure `dest` is removed.
+    /// ever overwritten. Blocks until finished. On failure `dest` is removed, unless `partial` says otherwise.
     pub fn extract(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
         *self.started.lock().unwrap() = Some(Instant::now());
         let created = dest.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::create_dir(dest));
         let result = created.map_err(|e| format!("{}: {e}", dest.display())).and_then(|()| {
             let result = self.run(archive, entries, dest, password);
             let result = if self.is_cancelled() { Err("Cancelled".into()) } else { result };
-            if result.is_err() {
+            if let Err(e) = &result {
                 if let Some(payload) = &self.payload {
                     payload.retract();
                 }
-                let _ = remove_tree(dest);
+                let keep = self.keep && !self.is_cancelled() && e != WRONG_PASSWORD && has_files(dest);
+                self.partial.store(keep, Relaxed);
+                if !keep {
+                    let _ = remove_tree(dest);
+                }
             } else if !is_tar(archive) {
                 *self.missing.lock().unwrap() = missing(entries, dest);
             }
@@ -555,9 +570,13 @@ impl Job {
         self.read_again.store(true, Relaxed);
         let extracted = self.run_tool(archive, &Vec::from_iter(targets), &path, password, None, None);
         self.read_again.store(false, Relaxed);
-        extracted?;
-        self.run_tool(archive, &all, dest, password, Some(&dir), log)?;
-        remove_tree(&path).map_err(|e| e.to_string())
+        // The other files can still be intact.
+        if !self.keep {
+            extracted.clone()?;
+        }
+        let linked = self.run_tool(archive, &all, dest, password, Some(&dir), log);
+        let removed = remove_tree(&path).map_err(|e| e.to_string());
+        extracted.and(linked).and(removed)
     }
 
     fn log(&self, entries: &[Entry]) -> Option<Log> {
@@ -981,6 +1000,13 @@ fn unsupported(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
+/// Whether there is anything but directories in `dir`.
+fn has_files(dir: &Path) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| e.file_type().is_ok_and(|t| !t.is_dir() || has_files(&e.path())))
+    })
+}
+
 /// The `entries` that were not extracted to `dest`. 7zz lists a newline in a name as `_`, and only some
 /// names with `\r` fit in its arguments, so only those can be missing.
 fn missing(entries: &[Entry], dest: &Path) -> Vec<PathBuf> {
@@ -1369,6 +1395,55 @@ mod tests {
         File::options().write(true).open(&a.path).unwrap().set_len(1 << 19).unwrap();
         assert!(Job::default().extract(&a.path, &a.entries, &tmp.join("out"), "").is_err());
         assert!(!tmp.join("out").exists());
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn keep_intact_files() {
+        let tmp = std::env::temp_dir().join(format!("8zip-keep-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("d")).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(tmp.join("d").join(name), name.repeat(5000)).unwrap();
+        }
+        fs::hard_link(tmp.join("d/a"), tmp.join("d/link")).unwrap();
+        let run = |tool: &str, args: &[&str]| {
+            assert!(Command::new(tool).args(args).current_dir(&tmp).output().unwrap().status.success());
+        };
+        run("7zz", &["a", "-mx0", "t.zip", "d/a", "d/b", "d/c"]);
+        run("7zz", &["a", "-mx0", "-psecret", "e.zip", "d/a", "d/b", "d/c"]);
+        run("bsdtar", &["-cf", "t.tar", "d/a", "d/link", "d/b", "d/c"]);
+        run("bsdtar", &["-czf", "t.tar.gz", "--options", "compression-level=0", "d/a", "d/link", "d/b", "d/c"]);
+        let extract = |name: &str, selected: &[PathBuf], job: Job, password: &str| {
+            let a = Archive::open(&tmp.join(name), password).unwrap();
+            let mut contents = fs::read(&a.path).unwrap();
+            if name.ends_with("tar") {
+                contents.truncate(contents.windows(9).position(|w| w == b"bbbbbbbbb").unwrap() + 100);
+            } else if name != "e.zip" {
+                let at = contents.windows(9).position(|w| w == b"bbbbbbbbb").unwrap();
+                contents[at + 100] ^= 1;
+            }
+            let damaged = tmp.join(format!("damaged-{name}"));
+            fs::write(&damaged, contents).unwrap();
+            let dest = tmp.join("out");
+            assert!(job.extract(&damaged, &a.below(selected), &dest, password).is_err(), "{name}");
+            assert_eq!(job.partial(), dest.exists(), "{name}");
+            let found = ["a", "link", "c"].map(|f| fs::read(dest.join("d").join(f)).is_ok_and(|t| t.len() == 5000));
+            assert!(fs::read_dir(&dest).map_or(0, Iterator::count) <= 1, "{name}");
+            let _ = remove_tree(&dest);
+            found
+        };
+        assert_eq!(extract("t.zip", &[], Job::keeping(), ""), [true, false, true]);
+        assert_eq!(extract("t.tar", &[], Job::keeping(), ""), [true, true, false]);
+        assert_eq!(extract("t.tar.gz", &[], Job::keeping(), ""), [true; 3]);
+        // The file it links to is extracted separately.
+        assert_eq!(extract("t.tar.gz", &["d/link".into()], Job::keeping(), ""), [false, true, false]);
+        assert_eq!(extract("t.zip", &[], Job::default(), ""), [false; 3]);
+        assert_eq!(extract("e.zip", &[], Job::keeping(), "wrong"), [false; 3]);
+        // What already exists isn't part of the extraction.
+        let a = Archive::open(&tmp.join("t.zip"), "").unwrap();
+        let job = Job::keeping();
+        assert!(job.extract(&a.path, &a.entries, &tmp.join("d"), "").is_err());
+        assert!(!job.partial() && tmp.join("d/a").exists());
         remove_tree(&tmp).unwrap();
     }
 
