@@ -292,9 +292,17 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
     if repeated {
         unsure.extend(stored().filter_map(|l| stored_file(l, find)).filter(|i| !seen.insert(*i)));
     }
-    let (mut links, mut all_found) = (HashMap::new(), true);
-    for line in stored().filter(|l| l.starts_with(b"a h")) {
-        if let Some((link, target)) = hard_link(line, find) {
+    // A hard link with its own copy of the contents is listed as a file. bsdtar writes them to the linked file again, so
+    // that file must exist, but any version of it will do.
+    let (mut links, mut all_found, mut rewritten) = (HashMap::new(), true, repeated);
+    for line in stored().filter(|l| l.starts_with(b"a h") || l.starts_with(b"a -")) {
+        let found = hard_link(line, find);
+        if line[2] == b'-' {
+            if let Some((link, target)) = found {
+                links.insert(entries[link].name.clone(), entries[target].name.clone());
+                rewritten = true;
+            }
+        } else if let Some((link, target)) = found {
             let Entry { name, item: Item { kind, size, .. }, .. } = entries[target].clone();
             if unsure.contains(&target) {
                 unsure.insert(link);
@@ -308,8 +316,7 @@ fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
         }
     }
     let links = Arc::new(links);
-    // A hard link with its own copy of the contents is listed as a file. bsdtar writes them to the linked file again.
-    let rewritten = repeated || !all_found || stored().any(|l| l.starts_with(b"a -") && hard_link(l, find).is_some());
+    rewritten |= !all_found;
     entries.iter_mut().for_each(|e| (e.links, e.rewritten) = (links.clone(), rewritten));
     if !all_found {
         // Any of these may be a hard link with contents.
@@ -1499,6 +1506,14 @@ mod tests {
         fs::write(tmp.join("t-linked.tar"), tar).unwrap();
         let linked = Archive::open(&tmp.join("t-linked.tar"), "").unwrap();
         assert_eq!(extract(&linked, ""), (true, [false; 4]), "{:?}", linked.entries);
+        // Alone, also when the archive has two versions of the file it links to.
+        for dest in ["alone", "alone repeated"].map(|d| tmp.join(d)) {
+            let linked = Archive::open(&linked.path, "").unwrap();
+            Job::default().extract(&linked.path, &linked.below(&["top/c.txt".into()]), &dest, "").unwrap();
+            assert_eq!(fs::read_to_string(dest.join("top/c.txt")).unwrap(), "contents of c.txt".repeat(99));
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1, "only the selection is left");
+            sh("bsdtar -rf ../t-linked.tar top/a*");
+        }
         sh("ln top/a* hard && bsdtar -cf ../t-hard.tar top/[ab]* top/[cd]* hard");
         let hard = Archive::open(&tmp.join("t-hard.tar"), "").unwrap();
         assert_eq!(extract(&hard, ""), (true, [false, true, true, true]), "linked files wait");
