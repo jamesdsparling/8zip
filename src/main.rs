@@ -650,7 +650,7 @@ impl Window {
 
     /// Goes to a path in this archive or another one. A folder on disk opens in the file manager.
     async fn go(self: Rc<Self>, path: PathBuf) {
-        let missing = || self.toast(&format!("“{}” does not exist", path.display()));
+        let missing = || self.toast(&format!("Not found: {}", path.display()));
         let archive = self.archive.borrow().clone();
         if let Some(archive) = archive
             && let Ok(inside) = path.strip_prefix(&archive.path)
@@ -745,7 +745,7 @@ impl Window {
                 }
             };
             let opened = opened.and_then(|a| {
-                let missing = || Some(format!("“{}” does not exist", path.join(&inside).display()));
+                let missing = || Some(format!("Not found: {}", path.join(&inside).display()));
                 if exists(&a, &inside) { Ok(a) } else { Err(missing()) }
             });
             match opened {
