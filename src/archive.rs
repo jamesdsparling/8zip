@@ -886,7 +886,11 @@ impl Job {
         let log = self.log(entries);
         if targets.is_subset(&names) {
             let result = self.run_tool(archive, (&all, &below), dest, password, None, log);
-            return result.or_else(|e| self.create_refused(archive, entries, dest, password).ok_or(e));
+            result.or_else(|e| self.create_refused(archive, entries, dest, password).ok_or(e))?;
+            if !is_tar(archive) {
+                self.create_root_links(archive, entries, dest, password)?;
+            }
+            return if entries.is_empty() { Ok(()) } else { check_extracted(dest) };
         }
         if !is_tar(archive) {
             // 7zz only links to files in `dest`: extract them too, and remove them after. Not those that would replace a
@@ -979,8 +983,7 @@ impl Job {
         };
         let result = self.supervise(&mut cmd, archive, password, log);
         let _ = fs::remove_file(list_path);
-        result?;
-        if names.is_empty() { Ok(()) } else { check_extracted(dest) }
+        result
     }
 
     fn supervise(&self, cmd: &mut Command, archive: &Path, password: &str, mut log: Option<Log>) -> Result<(), String> {
@@ -1099,9 +1102,36 @@ impl Job {
         for (e, size) in links.iter().zip(sizes) {
             let (target, next) = rest.split_at(size);
             rest = next;
-            created &= create_link(&root, &written(&e.name), target, e.item.mtime).is_ok();
+            created &= create_link(&root, &written(&e.name), target, e.item.mtime, true).is_ok();
         }
         created.then_some(())
+    }
+
+    /// 7zz leaves out symlinks to `/` without an error: creates them.
+    fn create_root_links(&self, archive: &Path, entries: &[Entry], dest: &Path, password: &str) -> Result<(), String> {
+        // Everything was extracted, without a list. An error is no reason to remove the files again.
+        let listed = if entries.is_empty() { Archive::open(archive, password).ok() } else { None };
+        let entries = listed.as_ref().map_or(entries, |a| &a.entries);
+        let lost = |e: &&Entry| {
+            e.item.kind == Kind::Symlink
+                && e.item.size == Some(1)
+                && fs::symlink_metadata(dest.join(written(&e.name))).is_err()
+        };
+        let links: Vec<&Entry> = entries.iter().filter(lost).collect();
+        if links.is_empty() {
+            return Ok(());
+        }
+        let targets = self.read_targets(archive, &links, links.len(), password);
+        let root = dest.canonicalize().map_err(|e| e.to_string())?;
+        for (e, _) in links.iter().zip(targets.unwrap_or_default()).filter(|(_, target)| *target == b'/') {
+            let path = written(&e.name);
+            match create_link(&root, &path, b"/", e.item.mtime, false) {
+                // The archive can have it twice.
+                Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(format!("{}: {e}", path.display())),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// The targets of `links` one after another, if they have `total` bytes as listed.
@@ -1423,20 +1453,22 @@ fn set_times(path: &Path, meta: &fs::Metadata) {
     let _ = utimensat(CWD, path, &times, AtFlags::SYMLINK_NOFOLLOW);
 }
 
-/// Creates the symlink `path` in `root`, a real path, in place of the empty file 7zz leaves. Never replaces anything else,
-/// or goes through another symlink.
-fn create_link(root: &Path, path: &Path, target: &[u8], mtime: SystemTime) -> io::Result<()> {
+/// Creates the symlink `path` in `root`, a real path, in place of the empty file 7zz leaves, if `replace`. Never replaces
+/// anything else, or goes through another symlink.
+fn create_link(root: &Path, path: &Path, target: &[u8], mtime: SystemTime, replace: bool) -> io::Result<()> {
     let parent = root.join(path.parent().unwrap_or(Path::new("")));
     let path = root.join(path);
-    let (dir_meta, meta) = (parent.symlink_metadata()?, path.symlink_metadata()?);
+    let dir_meta = parent.symlink_metadata()?;
     // Windows symlinks have other contents, with zeros.
     let valid = !target.is_empty() && !target.contains(&0);
     // A hard link to the symlink got the empty file instead.
-    let placeholder = meta.is_file() && meta.len() == 0 && meta.nlink() == 1;
-    if !valid || !placeholder || parent.canonicalize()? != parent {
+    let placeholder = |m: fs::Metadata| m.is_file() && m.len() == 0 && m.nlink() == 1;
+    if !valid || replace && !placeholder(path.symlink_metadata()?) || parent.canonicalize()? != parent {
         return Err(ErrorKind::InvalidInput.into());
     }
-    fs::remove_file(&path)?;
+    if replace {
+        fs::remove_file(&path)?;
+    }
     symlink(OsStr::from_bytes(target), &path)?;
     let seconds = mtime.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
     let time = Timespec { tv_sec: seconds as i64, tv_nsec: 0 };
@@ -1655,6 +1687,40 @@ mod tests {
     }
 
     #[test]
+    fn symlinks_to_root() {
+        let tmp = std::env::temp_dir().join(format!("8zip-root-links-{}", std::process::id()));
+        fs::create_dir_all(tmp.join("src/dir")).unwrap();
+        fs::write(tmp.join("src/a"), "a").unwrap();
+        let links = [("root", "/"), ("dir/root", "/"), ("b", "a"), ("refused", "../a")];
+        for (name, target) in links {
+            symlink(target, tmp.join("src").join(name)).unwrap();
+        }
+        let pack = "touch -hd 2001-01-01 root && touch -d 2001-01-01 dir && 7zz a -bso0 -snl ../t.7z . &&
+            7zz a -bso0 -snl ../t.zip . && 7zz a -bso0 -snl -psecret ../secret.7z . &&
+            bsdtar -cf ../t.cpio --format newc * && bsdtar -cf ../t.ova *";
+        assert!(Command::new("sh").arg("-c").arg(pack).current_dir(tmp.join("src")).status().unwrap().success());
+        for name in ["t.7z", "t.zip", "secret.7z", "t.cpio", "t.ova"] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            for (entries, out) in [(&a.entries[..], "listed"), (&[], "all")] {
+                let dest = tmp.join(format!("{name}-{out}"));
+                assert_eq!(Job::default().extract(&a.path, entries, &dest, "secret"), Ok(()), "{name} {out}");
+                for (link, target) in links {
+                    assert_eq!(fs::read_link(dest.join(link)).unwrap().as_os_str(), target, "{name} {out} {link}");
+                }
+                for path in ["root", "dir"] {
+                    let time = |dir: &Path| dir.join(path).symlink_metadata().unwrap().mtime();
+                    assert_eq!(time(&dest), time(&tmp.join("src")), "{name} {out} {path}");
+                }
+            }
+            // Nothing else is extracted.
+            let dest = tmp.join(format!("{name}-one"));
+            assert_eq!(Job::default().extract(&a.path, &a.below(&["root".into()]), &dest, "secret"), Ok(()), "{name}");
+            assert_eq!(fs::read_link(dest.join("root")).unwrap().as_os_str(), "/", "{name}");
+        }
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn refused_symlinks() {
         let tmp = std::env::temp_dir().join(format!("8zip-refused-{}", std::process::id()));
         let src = tmp.join("src");
@@ -1746,7 +1812,7 @@ mod tests {
         for (file, text) in [("outside/empty", ""), ("root/real/empty", ""), ("root/real/full", "text")] {
             fs::write(tmp.join(file), text).unwrap();
         }
-        let create = |path: &str, target: &[u8]| create_link(&root, Path::new(path), target, SystemTime::now());
+        let create = |path: &str, target: &[u8]| create_link(&root, Path::new(path), target, SystemTime::now(), true);
         for path in ["link/empty", "link", "real", "real/full", "real/none"] {
             assert!(create(path, b"target").is_err(), "{path}");
         }
