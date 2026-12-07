@@ -368,7 +368,10 @@ impl Window {
             gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
         );
         up.set_sensitive(false);
+        // Not expanding, as in Nautilus: the entry's maximum width then caps the path bar too, and wider windows centre
+        // it with growing margins.
         let title = gtk::Stack::builder()
+            .hexpand(false)
             .valign(gtk::Align::Center)
             .hhomogeneous(false)
             .transition_type(gtk::StackTransitionType::Crossfade)
