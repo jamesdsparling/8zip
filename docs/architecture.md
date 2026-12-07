@@ -56,7 +56,9 @@ at a block of zeros or where the archive is cut off between two files. Zeros wit
 end marker is only a warning, as a complete archive from some tools looks the same.
 
 Extraction always goes to a new directory and refuses an existing one, so it never overwrites anything.
-The result is then moved into place with a rename that can't replace anything (`src/place.rs`).
+The result is then moved into place with a rename that can't replace anything (`src/place.rs`): a single top-level item
+by itself and several in a new folder named after the archive (`8z -x`), or each item by itself (`8z -X`). A taken
+name gets the next free one, `a (2)`. Items that can't be moved stay in the new folder.
 
 ## Language: Rust, gtk4-rs, libadwaita
 

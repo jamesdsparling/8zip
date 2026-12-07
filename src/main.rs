@@ -2,7 +2,7 @@ use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar},
     lazyfs::{IDLE, Item, Kind, LazyFs, Payload, Phase, remove_tree},
-    place::place,
+    place::{place, place_each},
 };
 use gtk::{gdk, gio, glib, subclass::prelude::ObjectSubclassIsExt};
 use std::{
@@ -19,8 +19,10 @@ use std::{
 
 const APP_ID: &str = "dev.eightzip.EightZip";
 
-/// The command-line option, and the hint that passes it to the running instance.
+/// The command-line options that extract an archive next to itself, and the hints that pass them to the running
+/// instance: by the usual rule (see `Window::extract_to`), or each top-level item by itself.
 const EXTRACT_HERE: &str = "extract-here";
+const EXTRACT_ALL_HERE: &str = "extract-all-here";
 
 /// The setting for the list style, and the application action that switches it.
 const NAUTILUS_STYLE: &str = "nautilus-style";
@@ -562,7 +564,7 @@ impl Window {
             let Some(w) = w.upgrade() else { return };
             glib::spawn_future_local(async move {
                 if let Ok(file) = gtk::FileDialog::new().open_future(Some(&w.window)).await {
-                    w.open(file, PathBuf::new(), false);
+                    w.open(file, PathBuf::new(), None);
                 }
             });
         });
@@ -574,7 +576,7 @@ impl Window {
             glib::spawn_future_local(async move {
                 let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
                 if let Some(parent) = dialog.select_folder_future(Some(&w.window)).await.ok().and_then(|f| f.path()) {
-                    w.extract_to(&archive, &paths, &parent).await;
+                    w.extract_to(&archive, &paths, &parent, false).await;
                 }
             });
         });
@@ -982,7 +984,7 @@ impl Window {
         match path.ancestors().find(|p| p.is_file()) {
             Some(file) => {
                 let inside = path.strip_prefix(file).unwrap_or(Path::new("")).to_path_buf();
-                self.open(gio::File::for_path(file), inside, false);
+                self.open(gio::File::for_path(file), inside, None);
             }
             None => missing(),
         }
@@ -1039,16 +1041,16 @@ impl Window {
     }
 
     /// Opens an archive at the path `inside` it. With `extract_here`, also extracts it next to itself and then closes the
-    /// window.
-    fn open(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: bool) {
+    /// window; with `Some(true)`, each top-level item by itself.
+    fn open(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: Option<bool>) {
         let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
         let this = self.clone();
         glib::spawn_future_local(async move {
             let parent = path.parent().unwrap_or(Path::new("/"));
             let mut extract_here = extract_here;
-            if let Some(archive) = Archive::unlisted(&path).filter(|_| extract_here) {
+            if let (Some(archive), Some(each)) = (Archive::unlisted(&path), extract_here) {
                 this.stack.set_visible_child_name("extracting");
-                let extracted = this.extract_to(&archive, &[], parent).await;
+                let extracted = this.extract_to(&archive, &[], parent, each).await;
                 // Unless another archive was opened meanwhile, or is being opened.
                 if this.stack.visible_child_name().as_deref() != Some("extracting") {
                     return;
@@ -1056,7 +1058,7 @@ impl Window {
                 if extracted {
                     return this.window.close();
                 }
-                extract_here = false;
+                extract_here = None;
             }
             this.loading.set_opacity(0.0);
             this.loading.set_fraction(0.0);
@@ -1096,7 +1098,9 @@ impl Window {
                     this.reveal(&inside);
                     this.back.take();
                     this.forward.take();
-                    if extract_here && this.extract_to(&archive, &[], parent).await {
+                    if let Some(each) = extract_here
+                        && this.extract_to(&archive, &[], parent, each).await
+                    {
                         // Unless another archive was opened meanwhile, or is being opened.
                         let shown = this.archive.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, &archive));
                         if shown && this.stack.visible_child_name().as_deref() == Some("list") {
@@ -1169,16 +1173,20 @@ impl Window {
     }
 
     /// Extracts `paths` (everything when empty) into `parent`: a single item as it is, several in a new folder named
-    /// after the archive. Returns whether it succeeded.
-    async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path) -> bool {
+    /// after the archive, or with `each` every item by itself. Returns whether it succeeded.
+    async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path, each: bool) -> bool {
         // The tools drop the `/` of absolute names.
         let depth =
             paths.first().map_or(0, |p| p.strip_prefix("/").unwrap_or(p).components().count().saturating_sub(1));
         let tmp = || parent.join(format!(".8zip-{}", glib::uuid_string_random()));
         let Some((tmp, cut_off)) = self.extract(archive, paths, tmp, None).await else { return false };
-        let placed = place(&tmp, depth, folder_name(&archive.path).as_ref());
+        let name = folder_name(&archive.path);
+        let placed = match each {
+            true => place_each(&tmp, depth, name.as_ref()).map(|p| <[_; 1]>::try_from(p).ok().map(|[p]| p)),
+            false => place(&tmp, depth, name.as_ref()).map(Some),
+        };
         match &placed {
-            Ok(dest) => self.toast(&format!("Extracted to {}", dest.display())),
+            Ok(dest) => self.toast(&format!("Extracted to {}", dest.as_deref().unwrap_or(parent).display())),
             Err(e) if tmp.exists() => {
                 let body = format!(
                     "The extracted files are in the hidden folder “{}”.\n\n{e}",
@@ -1446,7 +1454,7 @@ fn main() -> glib::ExitCode {
         }
     });
     let s = shared.clone();
-    let present = move |file: Option<&gio::File>, extract_here: bool| {
+    let present = move |file: Option<&gio::File>, extract_here: Option<bool>| {
         let w = Window::new(&s);
         if let Some(e) = &*error.borrow() {
             w.toast(e);
@@ -1457,24 +1465,31 @@ fn main() -> glib::ExitCode {
         w.window.present();
     };
     let p = present.clone();
-    app.connect_activate(move |_| p(None, false));
-    app.connect_open(move |_, files, hint| files.iter().for_each(|f| present(Some(f), hint == EXTRACT_HERE)));
-    app.add_main_option(
-        EXTRACT_HERE,
-        glib::Char::from(0),
-        glib::OptionFlags::NONE,
-        glib::OptionArg::Filename,
-        "Extract an archive next to itself",
-        Some("ARCHIVE"),
-    );
+    app.connect_activate(move |_| p(None, None));
+    app.connect_open(move |_, files, hint| {
+        let extract_here = [EXTRACT_HERE, EXTRACT_ALL_HERE].iter().position(|h| hint == *h).map(|i| i == 1);
+        files.iter().for_each(|f| present(Some(f), extract_here));
+    });
+    for (name, short, text) in [
+        (EXTRACT_HERE, b'x', "Extract an archive next to itself: one item as it is, several in a new folder"),
+        (EXTRACT_ALL_HERE, b'X', "Extract every item of an archive next to the archive, with no new folder"),
+    ] {
+        let short = glib::Char::from(short);
+        app.add_main_option(name, short, glib::OptionFlags::NONE, glib::OptionArg::Filename, text, Some("ARCHIVE"));
+    }
     app.connect_handle_local_options(|app, options| {
-        let Ok(Some(path)) = options.lookup::<PathBuf>(EXTRACT_HERE) else { return ControlFlow::Continue(()) };
+        let Some((hint, path)) = [EXTRACT_HERE, EXTRACT_ALL_HERE]
+            .into_iter()
+            .find_map(|h| options.lookup::<PathBuf>(h).ok().flatten().map(|p| (h, p)))
+        else {
+            return ControlFlow::Continue(());
+        };
         if let Err(e) = app.register(gio::Cancellable::NONE) {
             eprintln!("{e}");
             return ControlFlow::Break(glib::ExitCode::FAILURE);
         }
         // The window this opens keeps the application running.
-        app.open(&[gio::File::for_path(path)], EXTRACT_HERE);
+        app.open(&[gio::File::for_path(path)], hint);
         ControlFlow::Break(glib::ExitCode::SUCCESS)
     });
     let code = app.run();

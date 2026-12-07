@@ -18,6 +18,38 @@ pub fn place(tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
 /// `rename` must never replace anything. Some file systems, such as NFS, can't do that: there, a single file stays in a
 /// directory called `name`, as does any item that can't be moved.
 fn place_with(rename: Rename, tmp: &Path, depth: usize, name: &OsStr) -> io::Result<PathBuf> {
+    let root = descend(tmp, depth)?;
+    let parent = tmp.parent().unwrap_or(Path::new("/"));
+    let single = only_child(&root)?;
+    let moved = single.and_then(|i| move_to_free(rename, &i, parent, i.file_name().unwrap_or(name)).ok());
+    let placed = moved.map_or_else(|| move_to_free(rename, &root, parent, name), Ok)?;
+    let _ = remove_tree(tmp);
+    Ok(placed)
+}
+
+/// Like `place`, but moves each item out by itself, even when there are several. Items that can't be moved stay in a
+/// directory called `name`. Returns the new paths. On failure, the items already moved stay where they are, and `tmp`
+/// with the rest.
+pub fn place_each(tmp: &Path, depth: usize, name: &OsStr) -> io::Result<Vec<PathBuf>> {
+    place_each_with(rename_new, tmp, depth, name)
+}
+
+fn place_each_with(rename: Rename, tmp: &Path, depth: usize, name: &OsStr) -> io::Result<Vec<PathBuf>> {
+    let root = descend(tmp, depth)?;
+    let parent = tmp.parent().unwrap_or(Path::new("/"));
+    let mut items = fs::read_dir(&root)?.map(|e| e.map(|e| e.path())).collect::<io::Result<Vec<_>>>()?;
+    items.sort();
+    let mut placed: Vec<_> =
+        items.iter().filter_map(|i| move_to_free(rename, i, parent, i.file_name().unwrap_or(name)).ok()).collect();
+    if placed.len() < items.len() {
+        placed.push(move_to_free(rename, &root, parent, name)?);
+    }
+    let _ = remove_tree(tmp);
+    Ok(placed)
+}
+
+/// Follows single directories `depth` levels down from `tmp`.
+fn descend(tmp: &Path, depth: usize) -> io::Result<PathBuf> {
     let mut root = tmp.to_owned();
     for _ in 0..depth {
         match only_child(&root)? {
@@ -25,12 +57,7 @@ fn place_with(rename: Rename, tmp: &Path, depth: usize, name: &OsStr) -> io::Res
             _ => break,
         }
     }
-    let parent = tmp.parent().unwrap_or(Path::new("/"));
-    let single = only_child(&root)?;
-    let moved = single.and_then(|i| move_to_free(rename, &i, parent, i.file_name().unwrap_or(name)).ok());
-    let placed = moved.map_or_else(|| move_to_free(rename, &root, parent, name), Ok)?;
-    let _ = remove_tree(tmp);
-    Ok(placed)
+    Ok(root)
 }
 
 fn only_child(dir: &Path) -> io::Result<Option<PathBuf>> {
@@ -143,6 +170,64 @@ mod tests {
         let placed = place(&tmp.join(".part"), 0, OsStr::new("a")).unwrap();
         assert_eq!(placed, tmp.join("locked"));
         assert_eq!(placed.metadata().unwrap().permissions().mode() & 0o777, 0o555);
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn place_each_without_replacing() {
+        let tmp = std::env::temp_dir().join(format!("8zip-each-{}", std::process::id()));
+        let part = tmp.join(".part");
+        let put = |files: &[&str], depth| {
+            for f in files {
+                fs::create_dir_all(part.join(f).parent().unwrap()).unwrap();
+                fs::write(part.join(f), "new").unwrap();
+            }
+            let placed = place_each(&part, depth, OsStr::new("a.b")).unwrap();
+            assert!(!part.exists());
+            placed.iter().map(|p| p.strip_prefix(&tmp).unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        fs::create_dir_all(tmp.join("top")).unwrap();
+        for f in ["f.txt", "a.b", "top/mine"] {
+            fs::write(tmp.join(f), "mine").unwrap();
+        }
+        assert_eq!(put(&["f.txt"], 0), ["f (2).txt"]);
+        assert_eq!(put(&["f.txt", "g", "top/x", "d/y"], 0), ["d", "f (3).txt", "g", "top (2)"]);
+        assert_eq!(put(&["g", "h"], 0), ["g (2)", "h"]);
+        assert_eq!(put(&["top/sub/x", "top/sub/y"], 2), ["x", "y"]);
+        assert!(tmp.join("d/y").exists() && tmp.join("top (2)/x").exists());
+        for f in ["f.txt", "a.b", "top/mine"] {
+            assert_eq!(fs::read_to_string(tmp.join(f)).unwrap(), "mine", "{f}");
+        }
+        assert_eq!(fs::read_dir(tmp.join("top")).unwrap().count(), 1);
+        remove_tree(&tmp).unwrap();
+    }
+
+    #[test]
+    fn place_each_keeps_what_cant_move() {
+        let tmp = std::env::temp_dir().join(format!("8zip-each-stuck-{}", std::process::id()));
+        let part = tmp.join(".part");
+        let write = |files: &[&str]| {
+            for f in files {
+                fs::create_dir_all(part.join(f).parent().unwrap()).unwrap();
+                fs::write(part.join(f), "new").unwrap();
+            }
+        };
+        // The file system can't rename without replacing: files stay in a new folder, folders move.
+        write(&["f", "g", "d/x"]);
+        let none = |_: &Path, _: &Path| Err(ErrorKind::InvalidInput.into());
+        let placed = place_each_with(none, &part, 0, OsStr::new("a")).unwrap();
+        assert_eq!(placed, [tmp.join("d"), tmp.join("a")]);
+        assert!(tmp.join("a/f").exists() && tmp.join("a/g").exists() && tmp.join("d/x").exists());
+        assert!(!part.exists());
+        // Nothing can move: what moved before stays, and so does the rest, in `tmp`.
+        write(&["h", "i"]);
+        let denied = |from: &Path, to: &Path| match from.ends_with("i") || from.ends_with(".part") {
+            true => Err(ErrorKind::PermissionDenied.into()),
+            false => rename_new(from, to),
+        };
+        assert!(place_each_with(denied, &part, 0, OsStr::new("a")).is_err());
+        assert_eq!(fs::read_to_string(tmp.join("h")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(part.join("i")).unwrap(), "new");
         remove_tree(&tmp).unwrap();
     }
 
