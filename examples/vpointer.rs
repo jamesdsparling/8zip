@@ -1,5 +1,6 @@
 //! Virtual pointer for headless tests. Reads commands from stdin:
-//! `move X Y`, `press`, `release`, `sleep MS`. Coordinates are output pixels (WIDTH HEIGHT args).
+//! `move X Y`, `press [BUTTON]`, `release [BUTTON]`, `sleep MS`. Coordinates are output pixels (WIDTH HEIGHT args).
+//! Buttons are numbered as in GDK: 1 left (the default), 2 middle, 3 right, 8 back, 9 forward.
 use std::{
     io::BufRead,
     thread::sleep,
@@ -21,6 +22,18 @@ macro_rules! ignore { ($($t:ty, $d:ty);*) => { $(impl Dispatch<$t, $d> for S {
 })* } }
 ignore!(wl_registry::WlRegistry, GlobalListContents; wl_seat::WlSeat, (); Manager, (); Pointer, ());
 
+/// The evdev code of a GDK button number.
+fn code(button: &[&str]) -> u32 {
+    match button {
+        [] | ["1"] => 0x110,
+        ["2"] => 0x112,
+        ["3"] => 0x111,
+        ["8"] => 0x113,
+        ["9"] => 0x114,
+        _ => panic!("unknown button {button:?}"),
+    }
+}
+
 fn main() {
     let dims: Vec<u32> = std::env::args().skip(1).map(|a| a.parse().unwrap()).collect();
     let conn = Connection::connect_to_env().unwrap();
@@ -37,8 +50,8 @@ fn main() {
         let now = start.elapsed().as_millis() as u32;
         match words.as_slice() {
             ["move", x, y] => pointer.motion_absolute(now, x.parse().unwrap(), y.parse().unwrap(), dims[0], dims[1]),
-            ["press"] => pointer.button(now, 0x110, ButtonState::Pressed),
-            ["release"] => pointer.button(now, 0x110, ButtonState::Released),
+            ["press", b @ ..] => pointer.button(now, code(b), ButtonState::Pressed),
+            ["release", b @ ..] => pointer.button(now, code(b), ButtonState::Released),
             ["sleep", ms] => {
                 sleep(Duration::from_millis(ms.parse().unwrap()));
                 continue;
