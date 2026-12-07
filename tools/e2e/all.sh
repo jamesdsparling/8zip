@@ -11,7 +11,7 @@ out=$(realpath "$out")
  rm -f ../t.7z ../t.zip; 7zz a -bso0 -mx1 -snl ../t.7z top; 7zz a -bso0 -mx1 -snl ../t.zip top; bsdtar -czf ../t.tar.gz top)
 fail=0
 t() { # name, file manager, archive
-    if EXPECT="${EXPECT:-$out/expect}" DRAG_FROM="${DRAG_FROM:-40 91}" WAIT=40 timeout 100 tools/e2e/drag.sh "$2" "$out/$1" target/debug/eightzip "$out/$3" > "$out/$1.txt" 2>&1
+    if EXPECT="${EXPECT:-$out/expect}" DRAG_FROM="${DRAG_FROM:-40 91}" WAIT=40 timeout 100 tools/e2e/drag.sh "$2" "$out/$1" target/debug/8z "$out/$3" > "$out/$1.txt" 2>&1
     then echo "PASS $1"; else echo "FAIL $1 (see $out/$1.txt)"; return 1; fi
 }
 mkdir -p "$out/several/d"

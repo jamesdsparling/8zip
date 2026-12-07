@@ -3,6 +3,11 @@ name = "eightzip"
 version = "0.1.0"
 edition = "2024"
 
+# The command is short to type; a crate name can't start with a digit.
+[[bin]]
+name = "8z"
+path = "src/main.rs"
+
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }

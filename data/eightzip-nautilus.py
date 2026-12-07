@@ -25,5 +25,5 @@ class EightZipMenu(GObject.GObject, Nautilus.MenuProvider):
     def extract(self, _item, locations):
         # Launched as an application, so that the new window gets the focus. Runs once for each archive.
         flags = Gio.AppInfoCreateFlags.SUPPORTS_STARTUP_NOTIFICATION
-        app = Gio.AppInfo.create_from_commandline("eightzip --extract-here", "8zip", flags)
+        app = Gio.AppInfo.create_from_commandline("8z --extract-here", "8zip", flags)
         app.launch(locations, Gdk.Display.get_default().get_app_launch_context())

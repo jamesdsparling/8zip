@@ -36,7 +36,7 @@ export DBUS_SESSION_BUS_ADDRESS; DBUS_SESSION_BUS_ADDRESS=$(cat "$run/bus")
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$run/sway.conf" >"$out/sway.log" 2>&1 &
 for _ in $(seq 50); do [ -s "$run/ready" ] && break; sleep 0.1; done
 read -r WAYLAND_DISPLAY SWAYSOCK < "$run/ready"; export WAYLAND_DISPLAY SWAYSOCK
-target/debug/eightzip "$out/t.7z" >"$out/app.log" 2>&1 &
+target/debug/8z "$out/t.7z" >"$out/app.log" 2>&1 &
 sleep 3
 # One pointer for the whole test.
 exec 5> >("$root/target/debug/examples/vpointer" 1600 900 >"$out/pointer.log" 2>&1)

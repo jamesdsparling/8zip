@@ -36,7 +36,7 @@
         '';
         # fusermount3 must be the setuid wrapper, so it comes from the system PATH.
         preFixup = "gappsWrapperArgs+=(--prefix PATH : ${pkgs.lib.makeBinPath backends})";
-        meta.mainProgram = "eightzip";
+        meta.mainProgram = "8z";
       };
 
       devShells.x86_64-linux = {
