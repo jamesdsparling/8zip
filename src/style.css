@@ -67,7 +67,7 @@ columnview > listview .secondary {
   opacity: var(--dim-opacity);
 }
 
-/* The menu has only the icon size buttons: as wide as the view menu of Nautilus, which has more. */
+/* The menu has only the icon size buttons. A fixed minimum width, near that of the view menu of Nautilus, which has more items. */
 popover.main-menu > contents {
   min-width: 212px;
 }
