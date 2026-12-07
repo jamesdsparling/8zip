@@ -222,6 +222,10 @@ struct Window {
     extract: gtk::Button,
     archive: RefCell<Option<Rc<Archive>>>,
     dir: RefCell<PathBuf>,
+    /// The folders visited before the one shown, latest last, and those to go forward to again, next last. Both belong to
+    /// the open archive.
+    back: RefCell<Vec<PathBuf>>,
+    forward: RefCell<Vec<PathBuf>>,
     /// How many items each folder in the list holds.
     counts: RefCell<HashMap<PathBuf, u64>>,
 }
@@ -449,6 +453,8 @@ impl Window {
             extract,
             archive: RefCell::default(),
             dir: RefCell::default(),
+            back: RefCell::default(),
+            forward: RefCell::default(),
             counts: RefCell::default(),
         });
         this.column(
@@ -526,6 +532,18 @@ impl Window {
             let parent = w.dir.borrow().parent().map(Path::to_path_buf);
             w.show(parent.unwrap_or_default());
         });
+        // The mouse's back and forward buttons, anywhere in the window, as in Nautilus.
+        let click = gtk::GestureClick::builder().button(0).propagation_phase(gtk::PropagationPhase::Capture).build();
+        let w = Rc::downgrade(&this);
+        click.connect_pressed(move |click, _, _, _| {
+            let Some(w) = w.upgrade() else { return };
+            match click.current_button() {
+                8 => w.step(true),
+                9 => w.step(false),
+                _ => {}
+            }
+        });
+        this.window.add_controller(click);
         let w = Rc::downgrade(&this);
         open.connect_clicked(move |_| {
             let Some(w) = w.upgrade() else { return };
@@ -1066,6 +1084,8 @@ impl Window {
                     let archive = Rc::new(archive);
                     *this.archive.borrow_mut() = Some(archive.clone());
                     this.reveal(&inside);
+                    this.back.take();
+                    this.forward.take();
                     if extract_here && this.extract_to(&archive, &[], parent).await {
                         // Unless another archive was opened meanwhile, or is being opened.
                         let shown = this.archive.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, &archive));
@@ -1084,7 +1104,33 @@ impl Window {
         });
     }
 
+    /// Shows a folder of the archive, which the back button returns from.
     fn show(self: &Rc<Self>, dir: PathBuf) {
+        if self.archive.borrow().is_none() {
+            return;
+        }
+        let from = self.dir.replace(dir.clone());
+        if from != dir {
+            self.back.borrow_mut().push(from);
+            self.forward.take();
+        }
+        self.fill(dir);
+    }
+
+    /// Goes back in the folder history, or forward with `back` false. Does nothing at its end, or while another archive
+    /// opens.
+    fn step(self: &Rc<Self>, back: bool) {
+        if self.stack.visible_child_name().as_deref() != Some("list") {
+            return;
+        }
+        let (source, other) = if back { (&self.back, &self.forward) } else { (&self.forward, &self.back) };
+        let Some(dir) = source.borrow_mut().pop() else { return };
+        other.borrow_mut().push(self.dir.replace(dir.clone()));
+        self.fill(dir);
+    }
+
+    /// Lists a folder of the archive.
+    fn fill(self: &Rc<Self>, dir: PathBuf) {
         let Some(archive) = self.archive.borrow().clone() else { return };
         let rows: Vec<_> = archive.children(&dir).into_iter().map(|i| glib::BoxedAnyObject::new(Row::new(i))).collect();
         // Each item counts once, however many entries are below it.
