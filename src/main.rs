@@ -544,6 +544,16 @@ impl Window {
             }
         });
         this.window.add_controller(click);
+        for (name, back) in [("back", true), ("forward", false)] {
+            let action = gio::SimpleAction::new(name, None);
+            let w = Rc::downgrade(&this);
+            action.connect_activate(move |_, _| {
+                if let Some(w) = w.upgrade() {
+                    w.step(back);
+                }
+            });
+            this.window.add_action(&action);
+        }
         let w = Rc::downgrade(&this);
         open.connect_clicked(move |_| {
             let Some(w) = w.upgrade() else { return };
@@ -1419,6 +1429,8 @@ fn main() -> glib::ExitCode {
     let e = error.clone();
     app.connect_startup(move |app| {
         app.set_accels_for_action("win.edit-location", &["<Control>l"]);
+        app.set_accels_for_action("win.back", &["<Alt>Left"]);
+        app.set_accels_for_action("win.forward", &["<Alt>Right"]);
         *e.borrow_mut() = s.mount().err();
         let css = gtk::CssProvider::new();
         css.load_from_string(include_str!("style.css"));
