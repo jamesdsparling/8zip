@@ -312,7 +312,7 @@ fn path_bar() -> (gtk::Box, gtk::Box) {
     (bar, buttons)
 }
 
-/// A button of the path bar, and the widget that holds it. `root` is the name and icon of a folder the bar starts at.
+/// A button of the path bar, and the widget that holds it. `root` is the name and icon of the archive the bar starts at.
 fn path_button(name: &str, root: Option<(glib::GString, gio::Icon)>, current: bool) -> (gtk::Button, gtk::Box) {
     let part = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1003,23 +1003,20 @@ impl Window {
         }
     }
 
-    /// Fills the path bar. It starts at the home folder, the mounted volume or the root, as in Nautilus.
+    /// Fills the path bar. It starts at the archive: folders on disk above it are not shown.
     fn show_path(self: &Rc<Self>) {
-        let Some(location) = self.location() else { return };
+        let (Some(archive), Some(location)) = (self.archive.borrow().as_ref().map(|a| a.path.clone()), self.location())
+        else {
+            return;
+        };
         while let Some(child) = self.path.first_child() {
             self.path.remove(&child);
         }
-        let mounts = gio::VolumeMonitor::get().mounts();
         for path in location.ancestors() {
-            let mount = || mounts.iter().find(|m| m.root().path().as_deref() == Some(path));
-            let root = if path == Path::new("/") {
-                let name = glib::os_info("NAME").unwrap_or_else(|| "Operating System".into());
-                Some((name, gio::ThemedIcon::new("drive-harddisk-symbolic").upcast()))
-            } else if path == glib::home_dir() {
-                Some(("Home".into(), gio::ThemedIcon::new("user-home-symbolic").upcast()))
-            } else {
-                mount().map(|m| (m.name(), m.symbolic_icon()))
-            };
+            let root = (path == archive).then(|| {
+                let name = archive.file_name().unwrap_or_default().to_string_lossy().into();
+                (name, gio::ThemedIcon::new("package-x-generic-symbolic").upcast())
+            });
             let is_root = root.is_some();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let (button, part) = path_button(&name, root, path == location);
