@@ -64,8 +64,10 @@ pointer "press 8" "release 8" "press 8" "release 8"; open_first_row; shot new; s
 pointer "press 9" "release 9"; shot fwd4; same fwd4 a
 pointer "press 8" "release 8"; shot back4; same back4 root
 # Alt+Left and Alt+Right do the same.
-keys() { "$wtype" -M alt -k "$1" -m alt; sleep 1; }
+# Without the pauses, the app can miss Alt.
+keys() { "$wtype" -M alt -s 300 -k "$1" -s 300 -m alt; sleep 1; }
 keys Right; shot alt1; same alt1 a
 keys Left; shot alt2; same alt2 root
+keys Right; shot alt3; same alt3 a
 [ $fail = 0 ] && echo PASS
 exit $fail
