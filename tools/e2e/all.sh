@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drag a folder out of real archives into each file manager and compare the result.
+# Drag a folder out of real archives into each file manager and compare the result; then `extract.sh`.
 # Usage: tools/e2e/all.sh [out-dir]   (takes about a minute; screenshots and logs stay in out-dir)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -29,5 +29,7 @@ links() { SELECT="500 500 400 85" DRAG_FROM="450 123" t "links-$1" "$2" links.7z
 EXPECT="$out/no-links" links nautilus nautilus & pids+=($!)
 EXPECT="$out/no-links" SANDBOX=1 links sandboxed nautilus & pids+=($!)
 for fm in thunar nemo; do EXPECT="$out/links" links $fm $fm & pids+=($!); done
+{ if tools/e2e/extract.sh "$out/extract" > "$out/extract.txt" 2>&1; then echo "PASS extract"
+  else echo "FAIL extract (see $out/extract.txt)"; false; fi; } & pids+=($!)
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 exit $fail
