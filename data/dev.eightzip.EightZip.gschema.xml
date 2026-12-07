@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <schemalist>
   <schema id="dev.eightzip.EightZip" path="/dev/eightzip/EightZip/">
-    <key name="nautilus-style" type="b">
-      <default>false</default>
-      <summary>Draw the list like Nautilus</summary>
+    <key name="zoom-level" type="i">
+      <range min="0" max="2"/>
+      <default>1</default>
+      <summary>Size of the rows and icons in the list</summary>
+      <description>0 is small, 1 standard and 2 large, as the list view of Nautilus.</description>
     </key>
   </schema>
 </schemalist>

@@ -1,46 +1,75 @@
-/* The drag source is the box in the cell, so the box has the padding. */
-columnview > listview > row > cell {
-  padding: 0;
-}
-
-columnview > listview > row > cell > box {
-  padding: 8px 6px;
-}
-
-/* The list style that looks like the list view of Nautilus. Both styles share the widgets. */
-columnview.nautilus {
+/* The list, with the rules of the list view of Nautilus (src/resources/style.css): at each zoom level, the same
+ * row height, gap, padding and icon size. The levels are the classes compact, standard and large. */
+columnview {
   padding: 0 24px;
 }
 
-columnview.nautilus > listview {
+columnview > listview {
   --accent-bg-color: #959595;
   padding: 12px 0 20px;
 }
 
-/* The gap between two rows is their transparent borders. The cells cover it, so that drags can start there. */
-columnview.nautilus > listview > row {
+/* The gap between two rows (border-spacing in Nautilus) is their transparent borders. The cells cover it, so that
+ * drags can start there. The cell's box has the padding, as the drag source is the box. */
+columnview > listview > row {
   border: 4px solid transparent;
   margin: 0 -4px;
+  /* 9px inside the border, as in Nautilus. */
   border-radius: 13px;
   background-clip: padding-box;
   outline-offset: -6px;
 }
 
-columnview.nautilus > listview > row > cell {
+columnview > listview > row > cell {
+  padding: 0;
   margin: -4px 0;
 }
 
-columnview.nautilus > listview > row > cell > box {
+columnview > listview > row > cell > box {
   padding: 10px 6px;
 }
 
-columnview.nautilus > listview image {
+columnview > listview image {
   -gtk-icon-size: 32px;
+  filter: drop-shadow(0px 1px 1px rgba(0,0,0,0.3));
 }
 
-columnview.nautilus > listview .secondary {
+columnview.compact > listview {
+  padding: 14px 0 22px;
+}
+
+columnview.compact > listview > row {
+  border-width: 2px;
+  margin: 0 -2px;
+  border-radius: 11px;
+}
+
+columnview.compact > listview > row > cell {
+  margin: -2px 0;
+}
+
+/* The rows of Nautilus are as tall as its star buttons there (24px, 3px of it outside the cell). */
+columnview.compact > listview > row > cell > box {
+  padding: 5px 6px;
+  min-height: 18px;
+}
+
+columnview.compact > listview image {
+  -gtk-icon-size: 16px;
+}
+
+columnview.large > listview image {
+  -gtk-icon-size: 64px;
+}
+
+columnview > listview .secondary {
   font-feature-settings: "tnum";
   opacity: var(--dim-opacity);
+}
+
+/* The menu has only the icon size buttons: as wide as the view menu of Nautilus, which has more. */
+popover.main-menu > contents {
+  min-width: 212px;
 }
 
 /* The path bar, with the rules of the one in Nautilus (src/resources/style.css). */

@@ -24,8 +24,12 @@ const APP_ID: &str = "dev.eightzip.EightZip";
 const EXTRACT_HERE: &str = "extract-here";
 const EXTRACT_ALL_HERE: &str = "extract-all-here";
 
-/// The setting for the list style, and the application action that switches it.
-const NAUTILUS_STYLE: &str = "nautilus-style";
+/// The setting for the size of the rows and icons in the list, and the application action that holds it: an index
+/// into `ZOOM_CLASSES`. The levels and their keys are those of the list view of Nautilus.
+const ZOOM_LEVEL: &str = "zoom-level";
+const ZOOM_STANDARD: i32 = 1;
+/// The style class of the list at each zoom level (see style.css).
+const ZOOM_CLASSES: [&str; 3] = ["compact", "standard", "large"];
 
 /// How long a file opened in another application stays available unused. Slow applications read it late.
 const OPENED_IDLE: Duration = Duration::from_secs(60);
@@ -364,6 +368,7 @@ impl Window {
         order.append(sorter(|a, b| (a.item.kind != Kind::Dir).cmp(&(b.item.kind != Kind::Dir))));
         order.append(view.sorter().unwrap());
         let selection = gtk::MultiSelection::new(Some(gtk::SortListModel::new(Some(items.clone()), Some(order))));
+        view.set_model(Some(&selection));
         let (open, up, extract) = (
             button("document-open-symbolic", "Open Archive"),
             button("go-up-symbolic", "Parent Folder"),
@@ -396,13 +401,11 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&open);
         header.pack_start(&up);
-        let menu = gio::Menu::new();
-        menu.append(Some("_Nautilus List Style"), Some(&format!("app.{NAUTILUS_STYLE}")));
         header.pack_end(
             &gtk::MenuButton::builder()
                 .icon_name("open-menu-symbolic")
                 .tooltip_text("Main Menu")
-                .menu_model(&menu)
+                .popover(&main_menu())
                 .build(),
         );
         header.pack_end(&extract);
@@ -479,7 +482,7 @@ impl Window {
             |w, a, b| w.size(&a.item).cmp(&w.size(&b.item)),
             |w, i| match (&i.kind, i.size) {
                 (Kind::File, Some(size)) => glib::format_size(size).into(),
-                (Kind::Dir, _) if w.nautilus() => match w.size(i) {
+                (Kind::Dir, _) => match w.size(i) {
                     1 => "1 item".into(),
                     n => format!("{n} items"),
                 },
@@ -492,28 +495,27 @@ impl Window {
             false,
             1.0,
             |_, a, b| a.item.mtime.cmp(&b.item.mtime),
-            |w, i| {
+            |_, i| {
                 let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
                 let Ok(time) = glib::DateTime::from_unix_local(unix) else { return String::new() };
-                let relative = || relative_date(&time, &glib::DateTime::now_local().ok()?);
-                let relative = if w.nautilus() { relative() } else { None };
+                let relative = glib::DateTime::now_local().ok().and_then(|now| relative_date(&time, &now));
                 relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
             },
         );
         let (w, v) = (Rc::downgrade(&this), view.downgrade());
-        let restyle = move || {
+        let zoom = move || {
             let (Some(w), Some(view)) = (w.upgrade(), v.upgrade()) else { return };
-            if w.nautilus() {
-                view.add_css_class("nautilus");
-            } else {
-                view.remove_css_class("nautilus");
+            let level = zoom_level(&w.shared.app);
+            for (n, class) in ZOOM_CLASSES.iter().enumerate() {
+                if n == level {
+                    view.add_css_class(class);
+                } else {
+                    view.remove_css_class(class);
+                }
             }
-            // Fills the cells again. The selection belongs to the model.
-            view.set_model(None::<&gtk::MultiSelection>);
-            view.set_model(Some(&w.selection));
         };
-        restyle();
-        shared.app.connect_action_state_changed(Some(NAUTILUS_STYLE), move |_, _, _| restyle());
+        zoom();
+        shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |_, _, _| zoom());
         // GTK would keep the row at the top in view, wherever it moves to.
         let v = view.downgrade();
         view.sorter().unwrap().connect_changed(move |_, _| {
@@ -611,7 +613,7 @@ impl Window {
         factory.connect_setup(move |_, cell| {
             let Some(this) = this.upgrade() else { return };
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let label =
                 gtk::Label::builder().xalign(0.0).hexpand(!main).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
             if main {
@@ -637,7 +639,7 @@ impl Window {
                 image.set_from_gicon(&gio::content_type_get_icon(&mime));
             }
             let label = row.last_child().and_downcast::<gtk::Label>().unwrap();
-            label.set_xalign(if this.nautilus() { xalign } else { 0.0 });
+            label.set_xalign(xalign);
             label.set_label(&text(&this, &item));
         });
         let this = Rc::downgrade(self);
@@ -658,11 +660,6 @@ impl Window {
             Kind::Dir => self.counts.borrow().get(&item.path).copied().unwrap_or(0),
             _ => item.size.unwrap_or(0),
         }
-    }
-
-    /// Whether the list looks like the one in Nautilus.
-    fn nautilus(&self) -> bool {
-        self.shared.app.action_state(NAUTILUS_STYLE).and_then(|s| s.get()).unwrap_or(false)
     }
 
     fn selected_items(&self) -> impl Iterator<Item = Item> {
@@ -1397,6 +1394,78 @@ impl Window {
     }
 }
 
+/// The main menu: the icon size buttons, as in the view menu of Nautilus.
+fn main_menu() -> gtk::PopoverMenu {
+    let section = gio::Menu::new();
+    for name in ["zoom-out", "zoom-in"] {
+        let item = gio::MenuItem::new(None, None);
+        item.set_attribute_value("custom", Some(&name.to_variant()));
+        section.append_item(&item);
+    }
+    let item = gio::MenuItem::new_section(Some("Icon Size"), &section);
+    item.set_attribute_value("display-hint", Some(&"inline-buttons".to_variant()));
+    let menu = gio::Menu::new();
+    menu.append_item(&item);
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.add_css_class("main-menu");
+    for (name, tooltip) in [("zoom-out", "Zoom Out"), ("zoom-in", "Zoom In")] {
+        let button = gtk::Button::builder()
+            .icon_name(format!("{name}-symbolic"))
+            .action_name(format!("app.{name}"))
+            .tooltip_text(tooltip)
+            .css_classes(["flat"])
+            .build();
+        popover.add_child(&button, name);
+    }
+    popover
+}
+
+/// The zoom level of the list, an index into `ZOOM_CLASSES`.
+fn zoom_level(app: &adw::Application) -> usize {
+    let level = app.action_state(ZOOM_LEVEL).and_then(|s| s.get::<i32>()).unwrap_or(ZOOM_STANDARD);
+    level.clamp(0, ZOOM_CLASSES.len() as i32 - 1) as usize
+}
+
+/// The zoom level and the actions that change it, with the keys of Nautilus.
+fn add_zoom_actions(app: &adw::Application) {
+    // Uninstalled, as in the development shell, there is no schema: the level then lasts until the exit.
+    let schema = gio::SettingsSchemaSource::default().and_then(|s| s.lookup(APP_ID, true));
+    if schema.is_some() {
+        app.add_action(&gio::Settings::new(APP_ID).create_action(ZOOM_LEVEL));
+    } else {
+        app.add_action(&gio::SimpleAction::new_stateful(ZOOM_LEVEL, None, &ZOOM_STANDARD.to_variant()));
+    }
+    let last = ZOOM_CLASSES.len() as i32 - 1;
+    let mut steps = Vec::new();
+    for (name, keys, step) in [
+        ("zoom-in", &["<Control>equal", "<Control>plus", "<Control>KP_Add", "ZoomIn"][..], Some(1)),
+        ("zoom-out", &["<Control>minus", "<Control>KP_Subtract", "ZoomOut"][..], Some(-1)),
+        ("zoom-standard", &["<Control>0", "<Control>KP_0"][..], None),
+    ] {
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(glib::clone!(
+            #[weak]
+            app,
+            move |_, _| {
+                let level = step.map_or(ZOOM_STANDARD, |step| zoom_level(&app) as i32 + step).clamp(0, last);
+                app.change_action_state(ZOOM_LEVEL, &level.to_variant());
+            }
+        ));
+        app.add_action(&action);
+        app.set_accels_for_action(&format!("app.{name}"), keys);
+        steps.push((action, step));
+    }
+    // As in Nautilus, the buttons are off at the ends.
+    let enable = move |app: &adw::Application| {
+        let level = zoom_level(app) as i32;
+        for (action, step) in &steps {
+            action.set_enabled(step.is_none_or(|step| (0..=last).contains(&(level + step))));
+        }
+    };
+    enable(app);
+    app.connect_action_state_changed(Some(ZOOM_LEVEL), move |app, _, _| enable(app));
+}
+
 /// How long ago `time` was, worded as in Nautilus. `None` for the future.
 fn relative_date(time: &glib::DateTime, now: &glib::DateTime) -> Option<String> {
     let day = |t: &glib::DateTime| {
@@ -1444,14 +1513,7 @@ fn main() -> glib::ExitCode {
         css.load_from_string(include_str!("style.css"));
         let display = gdk::Display::default().expect("GTK has a display");
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        // Uninstalled, as in the development shell, there is no schema: the choice then lasts until the exit.
-        let schema = gio::SettingsSchemaSource::default().and_then(|s| s.lookup(APP_ID, true));
-        if schema.is_some() {
-            app.add_action(&gio::Settings::new(APP_ID).create_action(NAUTILUS_STYLE));
-        } else {
-            let action = gio::SimpleAction::new_stateful(NAUTILUS_STYLE, None, &false.to_variant());
-            app.add_action(&action);
-        }
+        add_zoom_actions(app);
     });
     let s = shared.clone();
     let present = move |file: Option<&gio::File>, extract_here: Option<bool>| {
