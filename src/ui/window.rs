@@ -16,7 +16,6 @@ pub(crate) struct Window {
     /// The buttons of the path bar.
     pub(super) path: gtk::Box,
     pub(super) entry: gtk::Entry,
-    pub(super) extract: gtk::Button,
     pub(super) menu: gtk::MenuButton,
     pub(super) pane: Rc<Pane>,
 }
@@ -25,16 +24,33 @@ fn button(icon: &str, tooltip: &str) -> gtk::Button {
     gtk::Button::builder().icon_name(icon).tooltip_text(tooltip).build()
 }
 
+/// A button for a window action.
+fn action_button(icon: &str, tooltip: &str, action: &str) -> gtk::Button {
+    let b = button(icon, tooltip);
+    b.set_action_name(Some(action));
+    b
+}
+
+/// Back, forward and up, as in Nautilus (`nautilus-history-controls.blp`).
+fn history_buttons() -> gtk::Box {
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.append(&action_button("go-previous-symbolic", "Back", "win.back"));
+    buttons.append(&action_button("go-next-symbolic", "Forward", "win.forward"));
+    buttons.append(&action_button("go-up-symbolic", "Parent Folder", "win.up"));
+    buttons
+}
+
+/// The Browse in Files and Extract… buttons.
+fn archive_buttons() -> (gtk::Button, gtk::Button) {
+    let extract =
+        gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).action_name("win.extract").build();
+    (action_button("folder-symbolic", "Browse in Files", "win.browse"), extract)
+}
+
 impl Window {
     pub(crate) fn new(shared: &Rc<Shared>) -> Rc<Self> {
-        let (open, up, extract) = (
-            button("document-open-symbolic", "Open Archive"),
-            button("go-up-symbolic", "Parent Folder"),
-            gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
-        );
-        up.set_action_name(Some("win.up"));
-        let browse = button("folder-symbolic", "Browse in Files");
-        browse.set_action_name(Some("win.browse"));
+        let open = button("document-open-symbolic", "Open Archive");
+        let (history, (browse, extract)) = (history_buttons(), archive_buttons());
         // Not expanding, as in Nautilus: the entry's maximum width then caps the path bar too, and wider windows centre
         // it with growing margins.
         let title = gtk::Stack::builder()
@@ -60,7 +76,7 @@ impl Window {
         title.add_named(&editor, Some("entry"));
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&open);
-        header.pack_start(&up);
+        header.pack_start(&history);
         let menu = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Main Menu")
@@ -74,21 +90,40 @@ impl Window {
             .title("8zip")
             .default_width(800)
             .default_height(560)
+            // The smallest size of Nautilus's window, which a breakpoint needs.
+            .width_request(360)
+            .height_request(294)
             .build();
         let pane = Pane::new(shared, &window);
         let content = adw::ToolbarView::builder().content(&pane.toasts).build();
         content.add_top_bar(&header);
         content.add_bottom_bar(&pane.jobs);
+        // As in Nautilus (`nautilus-window.blp`): in a narrow window, the history buttons move to a bottom bar, and so do
+        // the buttons for the archive, leaving room for the path bar.
+        let bar = gtk::ActionBar::builder().revealed(false).build();
+        let (bar_browse, bar_extract) = archive_buttons();
+        bar.pack_start(&history_buttons());
+        bar.pack_end(&bar_extract);
+        bar.pack_end(&bar_browse);
+        content.add_bottom_bar(&bar);
+        let narrow = adw::Breakpoint::new(adw::BreakpointCondition::parse("max-width: 682sp").expect("a condition"));
+        narrow.add_setter(&bar, "revealed", Some(&true.to_value()));
+        for header_only in [history.upcast_ref::<gtk::Widget>(), browse.upcast_ref(), extract.upcast_ref()] {
+            narrow.add_setter(header_only, "visible", Some(&false.to_value()));
+        }
+        window.add_breakpoint(narrow);
         window.set_content(Some(&content));
 
-        let this = Rc::new(Self { window, header: title, path, entry, extract, menu, pane });
+        let this = Rc::new(Self { window, header: title, path, entry, menu, pane });
         this.add_actions();
         let w = Rc::downgrade(&this);
         *this.pane.shown.borrow_mut() = Box::new(move |pane| {
             let Some(w) = w.upgrade() else { return };
-            w.extract.set_sensitive(true);
+            w.enable("extract", true);
             w.enable("browse", true);
             w.enable("up", !pane.dir.borrow().as_os_str().is_empty());
+            w.enable("back", !pane.back.borrow().is_empty());
+            w.enable("forward", !pane.forward.borrow().is_empty());
             w.show_path();
         });
         this.connect_path(&cancel);
@@ -117,11 +152,6 @@ impl Window {
                     }
                 });
             }
-        ));
-        this.extract.connect_clicked(glib::clone!(
-            #[weak(rename_to = p)]
-            this.pane,
-            move |_| p.extract_to_chosen()
         ));
         let s = shared.clone();
         this.window.connect_close_request(move |_| {
@@ -170,13 +200,15 @@ impl Window {
             entry("open", |w| w.pane.open_selection()),
             entry("properties", |w| w.pane.show_properties()),
             entry("browse", |w| w.pane.browse()),
+            entry("extract", |w| w.pane.extract_to_chosen()),
             entry("invert-selection", |w| w.pane.invert_selection()),
             entry("main-menu", |w| w.menu.popup()),
             entry("shortcuts", |w| shortcuts_dialog().present(Some(&w.window))),
             entry("close", |w| w.window.close()),
         ]);
-        self.enable("up", false);
-        self.enable("browse", false);
+        for action in ["back", "forward", "up", "browse", "extract"] {
+            self.enable(action, false);
+        }
     }
 
     fn enable(&self, action: &str, enabled: bool) {
