@@ -88,55 +88,61 @@ impl Window {
             w.show_path();
         });
         this.connect_path(&cancel);
-        let p = Rc::downgrade(&this.pane);
-        this.up.connect_clicked(move |_| {
-            let Some(p) = p.upgrade() else { return };
-            let parent = p.dir.borrow().parent().map(Path::to_path_buf);
-            p.show(parent.unwrap_or_default());
-        });
+        this.up.connect_clicked(glib::clone!(
+            #[weak(rename_to = p)]
+            this.pane,
+            move |_| {
+                let parent = p.dir.borrow().parent().map(Path::to_path_buf);
+                p.show(parent.unwrap_or_default());
+            }
+        ));
         // The mouse's back and forward buttons, anywhere in the window, as in Nautilus.
         let click = gtk::GestureClick::builder().button(0).propagation_phase(gtk::PropagationPhase::Capture).build();
-        let p = Rc::downgrade(&this.pane);
-        click.connect_pressed(move |click, _, _, _| {
-            let Some(p) = p.upgrade() else { return };
-            match click.current_button() {
+        click.connect_pressed(glib::clone!(
+            #[weak(rename_to = p)]
+            this.pane,
+            move |click, _, _, _| match click.current_button() {
                 8 => p.step(true),
                 9 => p.step(false),
                 _ => {}
             }
-        });
+        ));
         this.window.add_controller(click);
         for (name, back) in [("back", true), ("forward", false)] {
             let action = gio::SimpleAction::new(name, None);
-            let p = Rc::downgrade(&this.pane);
-            action.connect_activate(move |_, _| {
-                if let Some(p) = p.upgrade() {
-                    p.step(back);
-                }
-            });
+            action.connect_activate(glib::clone!(
+                #[weak(rename_to = p)]
+                this.pane,
+                move |_, _| p.step(back)
+            ));
             this.window.add_action(&action);
         }
-        let p = Rc::downgrade(&this.pane);
-        open.connect_clicked(move |_| {
-            let Some(p) = p.upgrade() else { return };
-            glib::spawn_future_local(async move {
-                if let Ok(file) = gtk::FileDialog::new().open_future(Some(&p.window)).await {
-                    p.open(file, PathBuf::new(), None);
-                }
-            });
-        });
-        let p = Rc::downgrade(&this.pane);
-        this.extract.connect_clicked(move |_| {
-            let Some(p) = p.upgrade() else { return };
-            // The window may close before the dialog does.
-            let (Some(archive), paths) = (p.archive.borrow().clone(), p.selected()) else { return };
-            glib::spawn_future_local(async move {
-                let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
-                if let Some(parent) = dialog.select_folder_future(Some(&p.window)).await.ok().and_then(|f| f.path()) {
-                    p.extract_to(&archive, &paths, &parent, false).await;
-                }
-            });
-        });
+        open.connect_clicked(glib::clone!(
+            #[weak(rename_to = p)]
+            this.pane,
+            move |_| {
+                glib::spawn_future_local(async move {
+                    if let Ok(file) = gtk::FileDialog::new().open_future(Some(&p.window)).await {
+                        p.open(file, PathBuf::new(), None);
+                    }
+                });
+            }
+        ));
+        this.extract.connect_clicked(glib::clone!(
+            #[weak(rename_to = p)]
+            this.pane,
+            move |_| {
+                // The window may close before the dialog does.
+                let (Some(archive), paths) = (p.archive.borrow().clone(), p.selected()) else { return };
+                glib::spawn_future_local(async move {
+                    let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
+                    if let Some(parent) = dialog.select_folder_future(Some(&p.window)).await.ok().and_then(|f| f.path())
+                    {
+                        p.extract_to(&archive, &paths, &parent, false).await;
+                    }
+                });
+            }
+        ));
         let s = shared.clone();
         this.window.connect_close_request(move |_| {
             s.linger();

@@ -89,28 +89,30 @@ impl Pane {
                 view.scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
             }
         });
-        let w = Rc::downgrade(self);
-        view.connect_activate(move |_, n| {
-            let Some(w) = w.upgrade() else { return };
-            match item_of(w.selection.item(n)) {
-                Some(i) if i.kind == Kind::Dir => w.show(i.path),
-                Some(i) if i.kind == Kind::File => _ = glib::spawn_future_local(w.launch(i.path)),
+        view.connect_activate(glib::clone!(
+            #[weak(rename_to = p)]
+            self,
+            move |_, n| match item_of(p.selection.item(n)) {
+                Some(i) if i.kind == Kind::Dir => p.show(i.path),
+                Some(i) if i.kind == Kind::File => _ = glib::spawn_future_local(p.launch(i.path)),
                 _ => {}
             }
-        });
+        ));
     }
 
     /// Adds a column showing `text` at `xalign`. The `main` one has the icons and expands.
     fn column(self: &Rc<Self>, title: &str, main: bool, xalign: f32, sorter: gtk::Sorter, text: fn(&Entry) -> String) {
         let factory = gtk::SignalListItemFactory::new();
-        let this = Rc::downgrade(self);
-        factory.connect_setup(move |_, cell| {
-            let Some(this) = this.upgrade() else { return };
-            let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = NameCell::new(main);
-            this.add_drag(&row, cell, main);
-            cell.set_child(Some(&row));
-        });
+        factory.connect_setup(glib::clone!(
+            #[weak(rename_to = p)]
+            self,
+            move |_, cell| {
+                let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
+                let row = NameCell::new(main);
+                p.add_drag(&row, cell, main);
+                cell.set_child(Some(&row));
+            }
+        ));
         factory.connect_bind(move |_, cell| {
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
             let (Some(entry), Some(row)) =
