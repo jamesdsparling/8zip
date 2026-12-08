@@ -155,16 +155,15 @@ impl Timeout {
 
 /// The floating bar at the bottom right of the list, with the rules of Nautilus's (`nautilus-floating-bar.c`, and
 /// `set_floating_bar_status` in `nautilus-files-view.c`): it tells what is selected (see `selection_status`) and is hidden
-/// while nothing is. The text follows a change after half the double-click time, and the bar lets clicks through for
-/// the whole of it, so that it never takes the second click of a double click. It hides while the pointer is over it.
+/// while nothing is. The text follows a change after half the double-click time, and it hides while the pointer is over
+/// it. Unlike Nautilus's, it never takes clicks: it has no buttons, and the row under it gets them, both clicks of a
+/// double click too.
 struct FloatingBar {
     bar: gtk::Box,
     primary: gtk::Label,
     details: gtk::Label,
     /// Shows the status of the selection.
     status: Timeout,
-    /// Lets the bar take clicks again.
-    passthrough: Timeout,
     /// Checks whether the pointer has left the bar, while it hides it.
     hover: Timeout,
     /// Where the pointer is in the overlay, while it is in it.
@@ -194,6 +193,7 @@ fn add_floating_bar(overlay: &gtk::Overlay, selection: &gtk::MultiSelection) {
         .margin_end(4)
         .css_classes(["floating-bar"])
         .visible(false)
+        .can_target(false)
         .build();
     bar.append(&labels);
     overlay.add_overlay(&bar);
@@ -202,7 +202,6 @@ fn add_floating_bar(overlay: &gtk::Overlay, selection: &gtk::MultiSelection) {
         primary,
         details,
         status: Timeout::default(),
-        passthrough: Timeout::default(),
         hover: Timeout::default(),
         pointer: Cell::default(),
     });
@@ -218,7 +217,8 @@ fn add_floating_bar(overlay: &gtk::Overlay, selection: &gtk::MultiSelection) {
             t.changed(s);
         }
     });
-    // In the capture phase, as in Nautilus, so that it sees the pointer over the list and over the bar alike.
+    // On the overlay, in the capture phase, as in Nautilus: it sees the pointer over the list and over the bar alike,
+    // which takes no events.
     let motion = gtk::EventControllerMotion::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
     let t = this.clone();
     motion.connect_motion(move |m, x, y| {
@@ -231,17 +231,9 @@ fn add_floating_bar(overlay: &gtk::Overlay, selection: &gtk::MultiSelection) {
 }
 
 impl FloatingBar {
-    /// Shows the status of `selection` after half the double-click time, letting clicks through until a double click
-    /// is over.
+    /// Shows the status of `selection` after half the double-click time.
     fn changed(self: &Rc<Self>, selection: &gtk::MultiSelection) {
         let double_click = self.bar.settings().gtk_double_click_time().max(0) as u32;
-        self.bar.set_can_target(false);
-        let t = Rc::downgrade(self);
-        self.passthrough.set(double_click, move || {
-            if let Some(t) = t.upgrade() {
-                t.bar.set_can_target(true);
-            }
-        });
         let t = Rc::downgrade(self);
         let selection = selection.downgrade();
         self.status.set(double_click / 2, move || {
