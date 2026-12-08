@@ -56,5 +56,5 @@ while [ $SECONDS -lt $deadline ]; do diff -r "$EXPECT" "$out/dest" >/dev/null 2>
 grim "$out/after.png" || true
 kill $pointer 2>/dev/null || true
 echo "== $fm: dest contains:"; (cd "$out/dest" && find . -mindepth 1 | sort)
-echo "-- source log"; grep -v WARNING "$out/source.log" | tail -20
+echo "-- source log"; { grep -v WARNING "$out/source.log" || true; } | tail -20
 diff -r "$EXPECT" "$out/dest" && echo PASS

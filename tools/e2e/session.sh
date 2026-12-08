@@ -1,18 +1,37 @@
 # An isolated headless sway for the e2e scripts: sourced, never run. Inside `nix develop .#e2e`.
 # Before sourcing, set `out` to an existing absolute directory. Optional: E2E_SIZE "WxH" of the output (default 1600x900),
 # DARK=1 for the dark style.
-# Afterwards: a private D-Bus, XDG_RUNTIME_DIR=$run (a new directory), HOME=$out/home, WAYLAND_DISPLAY and SWAYSOCK of
-# the new sway, logs in $out/sway.log, the portal services on the private bus (see `portals`); everything stops and $run
-# goes away on exit. `root` is the checkout.
+# Afterwards: a private D-Bus that activates nothing, XDG_RUNTIME_DIR=$run (a new directory), HOME=$out/home,
+# WAYLAND_DISPLAY and SWAYSOCK of the new sway, logs in $out/sway.log, the portal services on the private bus (see
+# `portals`); everything stops and $run goes away on exit, and cleanup stops any other process started in the session
+# (listed in $out/strays.log). `root` is the checkout.
 # Helpers: windows, wait_windows, has_app, wait_for, wait_still, use_keyboard, key, owned, owner, app_chooser_portal,
 # pointer_start, pointer.
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 size=${E2E_SIZE:-1600x900} width=${size%x*} height=${size#*x}
 run=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/8zip-e2e.XXXX")
 mkdir -p "$out/home"
+# The processes started in this session that are still running, whoever their parent is (helpers that daemonize, such
+# as `podman pause` started by a terminal that Open With launched): all have XDG_RUNTIME_DIR=$run.
+strays() {
+    local p
+    for p in $(pgrep -u "$(id -u)"); do
+        [ "$p" != $$ ] && [ "$p" != "$BASHPID" ] || continue
+        { tr '\0' '\n' < "/proc/$p/environ"; } 2>/dev/null | grep -qxF "XDG_RUNTIME_DIR=$run" && echo "$p"
+    done
+    return 0
+}
 cleanup() {
-    kill $(jobs -p) $(cat "$run/buspid" 2>/dev/null) 2>/dev/null || true
+    kill $(jobs -p) ${vpointer:-} $(cat "$run/buspid" 2>/dev/null) 2>/dev/null || true
     sleep 0.5
+    local left
+    left=$(strays)
+    if [ -n "$left" ]; then
+        echo "stopping $(echo $left | wc -w) stray processes:" >> "$out/strays.log"
+        ps -o pid=,ppid=,args= -p "$(echo $left | tr ' ' ,)" >> "$out/strays.log" 2>&1 || true
+        kill $left 2>/dev/null || true; sleep 0.5
+        left=$(strays); [ -z "$left" ] || kill -9 $left 2>/dev/null || true
+    fi
     # Helpers (gvfs, document portal, our own mount) may have mounted FUSE filesystems in here: never delete through them.
     awk -v r="$run/" 'index($2, r) == 1 { print $2 }' /proc/mounts | while read -r m; do fusermount3 -uz "$m" || true; done
     if grep -q " $run/" /proc/mounts; then echo "still mounted, leaving $run" >&2; else rm -rf --one-file-system "${run:?}"; fi
@@ -30,7 +49,26 @@ export GIO_USE_VOLUME_MONITOR=unix
 export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state
 [ -z "${DARK:-}" ] || export ADW_DEBUG_COLOR_SCHEME=prefer-dark
 unset WAYLAND_DISPLAY SWAYSOCK DISPLAY DBUS_SESSION_BUS_ADDRESS
-dbus-daemon --session --fork --print-address=3 --print-pid=4 3>"$run/bus" 4>"$run/buspid"
+# A session bus without the host's service files: nothing is D-Bus-activated from the host profile (gvfs, goa,
+# localsearch, apps), as activated services outlive the session. What the tests need is started as a job (see
+# `portals`). GTK uses the portal only if the bus lists it as activatable, so its only service file names a command that
+# fails: activating it starts nothing.
+mkdir -p "$run/services"
+printf '[D-BUS Service]\nName=org.freedesktop.portal.Desktop\nExec=%s\n' "$(command -v false)" \
+    > "$run/services/org.freedesktop.portal.Desktop.service"
+cat > "$run/bus.conf" <<CONF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <keep_umask/>
+  <listen>unix:dir=$run</listen>
+  <auth>EXTERNAL</auth>
+  <servicedir>$run/services</servicedir>
+  <policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy>
+</busconfig>
+CONF
+dbus-daemon --config-file="$run/bus.conf" --fork --print-address=3 --print-pid=4 3>"$run/bus" 4>"$run/buspid"
 export DBUS_SESSION_BUS_ADDRESS; DBUS_SESSION_BUS_ADDRESS=$(cat "$run/bus")
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$run/sway.conf" >"$out/sway.log" 2>&1 &
 for _ in $(seq 50); do [ -s "$run/ready" ] && break; sleep 0.1; done
@@ -113,7 +151,7 @@ owner() {
 # Open With… shows the portal's app chooser (app id xdg-desktop-portal-gtk). Its permission store keeps the app choices
 # in $HOME. Call it before starting the app.
 app_chooser_portal() {
-    local backend old
+    local backend old new
     backend=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal-gtk)
     ln -sf "$backend/share/xdg-desktop-portal/portals/gtk.portal" "$run/portals/"
     printf '[preferred]\ndefault=none\norg.freedesktop.impl.portal.AppChooser=gtk\n' > "$run/portals/portals.conf"
@@ -123,10 +161,13 @@ app_chooser_portal() {
     # The frontend reads its backends only at startup: a new one takes the name over, so it never goes unowned.
     old=$(owner org.freedesktop.portal.Desktop)
     XDG_DESKTOP_PORTAL_DIR=$run/portals "$portal/libexec/xdg-desktop-portal" --replace >>"$out/portals.log" 2>&1 &
-    wait_for 10 eval '[ "$(owner org.freedesktop.portal.Desktop)" != "$old" ]'
+    wait_for 10 eval 'new=$(owner org.freedesktop.portal.Desktop 2>/dev/null); [ -n "$new" ] && [ "$new" != "$old" ]'
 }
 # Starts one virtual pointer for the whole run (a new one per click loses presses in sway).
-pointer_start() { exec 5> >("$root/target/debug/examples/vpointer" "$width" "$height" >>"$out/pointer.log" 2>&1); }
+pointer_start() {
+    exec 5> >("$root/target/debug/examples/vpointer" "$width" "$height" >>"$out/pointer.log" 2>&1)
+    vpointer=$!
+}
 # Sends `examples/vpointer` commands (`move X Y`, `press [BUTTON]`, `release [BUTTON]`, `sleep MS`), one per argument,
 # and returns after the time they should take (their sleeps plus 20 ms each and 100 ms): vpointer sends no
 # acknowledgement, so this is an estimate.
