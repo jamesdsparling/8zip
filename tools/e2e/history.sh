@@ -22,8 +22,9 @@ target/debug/8z "$out/t.7z" >"$out/app.log" 2>&1 &
 wait_windows 1
 wait_still
 pointer_start
-# The header shows the folder: its pixels tell the folders apart.
-shot() { wait_still; grim "$out/$1.png"; grim -g "0,0 1600x47" -t ppm "$out/$1.ppm"; }
+# The header shows the folder: its pixels tell the folders apart. From x 160, after the history buttons, as in keys.sh:
+# back and forward are enabled or not by the history, not by the folder.
+shot() { wait_still; grim "$out/$1.png"; grim -g "160,0 1440x47" -t ppm "$out/$1.ppm"; }
 # The window up to the Size column, for the scroll position and the selection: that column is as wide as the longest
 # size of the rows laid out so far.
 whole() { wait_still; grim "$out/$1.png"; grim -g "0,0 1300x900" -t ppm "$out/$1.ppm"; }
