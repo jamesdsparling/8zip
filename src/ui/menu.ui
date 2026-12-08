@@ -63,6 +63,10 @@
         <attribute name="label">_Keyboard Shortcuts</attribute>
         <attribute name="action">win.shortcuts</attribute>
       </item>
+      <item>
+        <attribute name="label">_About 8zip</attribute>
+        <attribute name="action">app.about</attribute>
+      </item>
     </section>
   </menu>
   <object class="GtkPopoverMenu" id="menu">

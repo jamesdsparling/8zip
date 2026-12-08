@@ -1,4 +1,4 @@
-//! The main menu and the application actions it holds: zoom, hidden files and quit, and the visible columns.
+//! The main menu and the application actions it holds: zoom, hidden files, about and quit, and the visible columns.
 
 use super::list::{DEFAULT_COLUMNS, VISIBLE_COLUMNS};
 use crate::APP_ID;
@@ -36,7 +36,7 @@ pub(super) fn show_hidden(app: &adw::Application) -> bool {
     app.action_state(SHOW_HIDDEN).and_then(|s| s.get()).unwrap_or(false)
 }
 
-/// The application actions of the main menu and the keys: show hidden files and quit.
+/// The application actions of the main menu and the keys: show hidden files, about and quit.
 pub(super) fn add_app_actions(app: &adw::Application) {
     setting_action(app, SHOW_HIDDEN, false.to_variant());
     setting_action(app, VISIBLE_COLUMNS, DEFAULT_COLUMNS.to_variant());
@@ -44,7 +44,19 @@ pub(super) fn add_app_actions(app: &adw::Application) {
     let quit = gio::ActionEntry::builder("quit")
         .activate(|app: &adw::Application, _, _| app.windows().iter().for_each(|w| w.close()))
         .build();
-    app.add_action_entries([quit]);
+    // As About Files in Nautilus.
+    let about = gio::ActionEntry::builder("about")
+        .activate(|app: &adw::Application, _, _| {
+            let dialog = adw::AboutDialog::builder()
+                .application_name("8zip")
+                .application_icon(APP_ID)
+                .version(env!("CARGO_PKG_VERSION"))
+                .comments("Browse archives, drag files out of them and extract them")
+                .build();
+            dialog.present(app.active_window().as_ref());
+        })
+        .build();
+    app.add_action_entries([quit, about]);
 }
 
 /// The zoom level of the list, an index into `ZOOM_CLASSES`.
