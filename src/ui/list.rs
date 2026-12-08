@@ -9,12 +9,15 @@ use super::{
     properties::{grouped, ls_mode, ratio_text},
 };
 use adw::prelude::*;
-use eightzip::lazyfs::{Item, Kind};
+use eightzip::{
+    archive,
+    lazyfs::{Item, Kind},
+};
 use gtk::{gdk, gio, glib};
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -158,7 +161,7 @@ fn size_text(e: &Entry) -> String {
         (Kind::File, Some(size)) => glib::format_size(size).into(),
         (Kind::Dir, _) => match e.size() {
             1 => "1 item".into(),
-            n => format!("{n} items"),
+            n => format!("{} items", grouped(n)),
         },
         _ => String::new(),
     }
@@ -296,10 +299,11 @@ impl Pane {
         };
         zoom(&self.shared.app);
         self.shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |app, _, _| zoom(app));
-        let f = self.filter.downgrade();
+        let p = Rc::downgrade(self);
         self.shared.app.connect_action_state_changed(Some(SHOW_HIDDEN), move |_, _, _| {
-            if let Some(f) = f.upgrade() {
-                f.changed(gtk::FilterChange::Different);
+            if let Some(p) = p.upgrade() {
+                p.recount();
+                p.filter.changed(gtk::FilterChange::Different);
             }
         });
         self.add_sort_action();
@@ -527,21 +531,12 @@ impl Pane {
     /// Lists a folder of the archive.
     pub(super) fn fill(self: &Rc<Self>, dir: PathBuf) {
         let Some(archive) = self.archive.borrow().clone() else { return };
-        // Each item counts once, however many entries are below it.
-        let mut found = BTreeSet::new();
-        let mut counts = HashMap::new();
+        let counts = folder_counts(&archive.entries, &dir, show_hidden(&self.shared.app));
         // The last entry of a name, which extracting leaves, when it is there more than once.
         let mut details = HashMap::new();
         for e in &archive.entries {
-            let Ok(path) = e.item.path.strip_prefix(&dir) else { continue };
-            if path.components().count() == 1 {
+            if e.item.path.strip_prefix(&dir).is_ok_and(|p| p.components().count() == 1) {
                 details.insert(&e.item.path, &e.details);
-            }
-            let mut parts = path.components();
-            if let (Some(folder), Some(item)) = (parts.next(), parts.next())
-                && found.insert((folder, item))
-            {
-                *counts.entry(dir.join(folder)).or_default() += 1;
             }
         }
         let count = |i: &Item| counts.get(&i.path).copied().unwrap_or(0);
@@ -559,6 +554,50 @@ impl Pane {
         (self.shown.borrow())(self);
         self.stack.set_visible_child_name("list");
     }
+
+    /// Counts the items of the folders shown again, after hidden files were shown or hidden. Only the rows of folders whose
+    /// count changed are replaced, and those that were selected are selected again.
+    fn recount(&self) {
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let counts = folder_counts(&archive.entries, &self.dir.borrow(), show_hidden(&self.shared.app));
+        let selected: BTreeSet<_> = self.selected_items().map(|i| i.path).collect();
+        let mut replaced = Vec::new();
+        for n in 0..self.items.n_items() {
+            let Some(e) = self.items.item(n).and_downcast::<Entry>() else { continue };
+            let count = counts.get(&e.item().path).copied().unwrap_or(0);
+            if e.item().kind == Kind::Dir && e.size() != count {
+                let new = Entry::new(e.item().clone(), count, e.details().clone());
+                self.items.splice(n, 1, &[new]);
+                if selected.contains(&e.item().path) {
+                    replaced.push(e.item().path.clone());
+                }
+            }
+        }
+        for n in 0..self.selection.n_items() {
+            if item_of(self.selection.item(n)).is_some_and(|i| replaced.contains(&i.path)) {
+                self.selection.select_item(n, false);
+            }
+        }
+    }
+}
+
+/// How many items each folder right below `dir` holds, as Nautilus counts them (`count_non_skipped_files` in
+/// `nautilus-directory-async.c`): each item once, however many entries are below it, and hidden ones only when `hidden`
+/// files are shown.
+fn folder_counts(entries: &[archive::Entry], dir: &Path, hidden: bool) -> HashMap<PathBuf, u64> {
+    let mut found = BTreeSet::new();
+    let mut counts = HashMap::new();
+    for e in entries {
+        let Ok(path) = e.item.path.strip_prefix(dir) else { continue };
+        let mut parts = path.components();
+        if let (Some(folder), Some(item)) = (parts.next(), parts.next())
+            && (hidden || !is_hidden(&item.as_os_str().to_string_lossy()))
+            && found.insert((folder, item))
+        {
+            *counts.entry(dir.join(folder)).or_default() += 1;
+        }
+    }
+    counts
 }
 
 /// How long ago `time` was, worded as in Nautilus. `None` for the future.
@@ -645,6 +684,41 @@ mod tests {
         );
         let link = Item { path: "l".into(), kind: Kind::Symlink, size: None, mtime: UNIX_EPOCH, executable: false };
         assert_eq!(status(vec![Entry::new(link, 0, Details::default())]), s("“l” selected", ""));
+    }
+
+    /// A folder's count skips hidden items unless they are shown, counts each item once, and is grouped by thousands.
+    #[test]
+    fn folder_counts_skip_hidden() {
+        let entry = |path: &str, kind| archive::Entry {
+            name: path.into(),
+            encrypted: false,
+            links: Default::default(),
+            rewritten: false,
+            folders: Default::default(),
+            item: Item { path: path.into(), kind, size: None, mtime: UNIX_EPOCH, executable: false },
+            details: Details::default(),
+        };
+        let mut entries: Vec<_> = (0..1234).map(|n| entry(&format!("top/big/{n}.txt"), Kind::File)).collect();
+        entries.extend([
+            entry("top/big/.hidden", Kind::File),
+            entry("top/big/backup~", Kind::File),
+            entry("top/big/sub/deep.txt", Kind::File),
+            entry("top/big/sub/more.txt", Kind::File),
+            entry("top/.cache/a", Kind::File),
+            entry("top/empty", Kind::Dir),
+            entry("other/x", Kind::File),
+        ]);
+        let dir = Path::new("top");
+        let shown = folder_counts(&entries, dir, true);
+        let hidden = folder_counts(&entries, dir, false);
+        assert_eq!(shown.get(Path::new("top/big")), Some(&1237));
+        assert_eq!(hidden.get(Path::new("top/big")), Some(&1235));
+        assert_eq!(shown.get(Path::new("top/.cache")), Some(&1));
+        assert_eq!(hidden.get(Path::new("top/.cache")), Some(&1));
+        assert_eq!((shown.get(Path::new("top/empty")), shown.get(Path::new("other"))), (None, None));
+        assert_eq!(size_text(&folder("big", 1234)), "1,234 items");
+        assert_eq!(size_text(&folder("big", 1)), "1 item");
+        assert_eq!(size_text(&folder("big", 0)), "0 items");
     }
 
     fn names(mut entries: Vec<Entry>, compare: fn(&Entry, &Entry) -> Ordering) -> Vec<String> {
