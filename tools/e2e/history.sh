@@ -19,7 +19,7 @@ wait_still
 pointer_start
 # The header shows the folder: its pixels tell the folders apart.
 shot() { wait_still; grim "$out/$1.png"; grim -g "0,0 1600x47" -t ppm "$out/$1.ppm"; }
-open_first_row() { pointer "move 40 91" press release "sleep 100" press release; }
+open_first_row() { pointer "move 40 113" press release "sleep 100" press release; }
 # Text can be drawn a few pixels differently; another folder changes hundreds.
 alike() { [ "$(cmp -l "$out/$1.ppm" "$out/$2.ppm" | wc -l)" -lt 30 ]; }
 same() { if alike "$1" "$2"; then echo "ok   $1 = $2"; else echo "FAIL $1 != $2"; fail=1; fi; }

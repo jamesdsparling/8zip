@@ -2,7 +2,7 @@
 # Copy with Ctrl+C in 8zip, paste with Ctrl+V into a real file manager, in an isolated headless sway.
 # Usage (inside `nix develop .#e2e`): tools/e2e/copy.sh <nautilus|dolphin|thunar|nemo> <out-dir> <archive>
 # Env: EXPECT directory the destination must become identical to
-#      CLICK "x y" the row to select (default "40 91")
+#      CLICK "x y" the row to select (default "40 113")
 #      WAIT  seconds to wait for files after the paste (default 30)
 #      DARK=1 dark style, for screenshots
 # Checks that Ctrl+C in the location entry copies no files, that nothing is extracted before the paste, that the files
@@ -28,7 +28,7 @@ dolphin) dolphin --new-window "$out/dest" ;;
 esac >"$out/target.log" 2>&1 &
 wait_windows 2
 wait_still
-read -r cx cy <<< "${CLICK:-40 91}"
+read -r cx cy <<< "${CLICK:-40 113}"
 click "$cx" "$cy"
 # Ctrl+C in the location entry copies its text, not the files.
 key ctrl+l; sleep 0.5
