@@ -90,6 +90,21 @@ impl Pane {
             folder_empty,
             move |s, _, _, _| folder_empty.set_visible(s.n_items() == 0)
         ));
+        // When the last row goes while a row has the focus, GTK moves the focus out of the list and the list's own keys
+        // (see `keys::add_list_keys`) stop working until it is clicked. The list keeps it instead.
+        let focus = gtk::EventControllerFocus::new();
+        view.add_controller(focus.clone());
+        selection.connect_items_changed(glib::clone!(
+            #[weak]
+            view,
+            #[weak]
+            focus,
+            move |s, _, _, _| {
+                if s.n_items() == 0 && focus.contains_focus() {
+                    view.grab_focus();
+                }
+            }
+        ));
         let overlay =
             gtk::Overlay::builder().child(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build()).build();
         overlay.add_overlay(&folder_empty);
