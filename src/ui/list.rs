@@ -6,7 +6,7 @@ use super::{
     keys::{add_list_keys, is_hidden},
     menu::{SHOW_HIDDEN, ZOOM_CLASSES, ZOOM_LEVEL, show_hidden, zoom_level},
     pane::Pane,
-    properties::{ls_mode, ratio_text},
+    properties::{grouped, ls_mode, ratio_text},
 };
 use adw::prelude::*;
 use eightzip::lazyfs::{Item, Kind};
@@ -578,19 +578,6 @@ fn relative_date(time: &glib::DateTime, now: &glib::DateTime) -> Option<String> 
         _ => return None,
     })
 }
-/// `n` with its thousands grouped, as `%'d` writes them in Nautilus: `1,234`. The same as `grouped` in properties.rs.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
