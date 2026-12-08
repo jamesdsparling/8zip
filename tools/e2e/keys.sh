@@ -76,6 +76,14 @@ key Escape; key ctrl+h; focus_list; shot hidden-off3; same rows hidden-off3 hidd
 # Ctrl+? shows the shortcuts. wtype sends "?" without Shift.
 key ctrl+question; shot shortcuts; differ all shortcuts hidden-off3
 key Escape; shot shortcuts-closed; same all shortcuts-closed hidden-off3
+# Ctrl+I and Alt+Enter show the properties: of the archive with nothing selected, else of the selection, the same
+# dialog for both keys.
+key ctrl+i; shot props-archive; differ all props-archive shortcuts-closed
+key Escape; shot props-closed; same all props-closed shortcuts-closed
+pointer "$(row 0)" press release; shot props-selected
+key alt+Return; shot props-alt; differ all props-alt props-selected; differ all props-alt props-archive
+key Escape; key ctrl+i; shot props-ctrl; same all props-ctrl props-alt
+key Escape; shot props-closed2; same all props-closed2 props-selected
 # Ctrl+Q closes every window.
 target/debug/8z "$out/t.7z" >>"$out/app.log" 2>&1 &
 wait_windows 2
