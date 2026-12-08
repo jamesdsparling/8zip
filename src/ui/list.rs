@@ -234,6 +234,7 @@ impl Pane {
             }
         });
         add_list_keys(&view);
+        self.add_context_menus();
         // GTK would keep the row at the top in view, wherever it moves to.
         let v = view.downgrade();
         view.sorter().unwrap().connect_changed(move |_, _| {
@@ -270,6 +271,7 @@ impl Pane {
                 let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
                 let row = NameCell::new(main);
                 p.add_drag(&row, cell, main);
+                p.add_context_click(&row, cell);
                 cell.set_child(Some(&row));
             }
         ));

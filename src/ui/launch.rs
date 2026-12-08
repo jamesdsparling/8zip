@@ -4,7 +4,11 @@ use super::pane::Pane;
 use adw::prelude::*;
 use eightzip::lazyfs::Phase;
 use gtk::{gio, glib};
-use std::{path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 /// How long a file opened in another application stays available unused. Slow applications read it late.
 const OPENED_IDLE: Duration = Duration::from_secs(60);
@@ -29,13 +33,14 @@ fn may_run(mime: &str) -> bool {
 }
 
 impl Pane {
-    /// Opens a file with its default application. It is served read-only from the mount, so the application cannot
-    /// save changes that would be lost.
-    pub(super) async fn launch(self: Rc<Self>, path: PathBuf) {
-        let Some(archive) = self.archive.borrow().clone() else { return };
-        let paths = vec![path.clone()];
+    /// Serves `path` read-only from the mount, so that an application cannot save changes that would be lost, and
+    /// returns it once it is extracted.
+    async fn served(self: &Rc<Self>, path: &Path) -> Option<gio::File> {
+        let archive = self.archive.borrow().clone()?;
+        let paths = vec![path.to_path_buf()];
         let Some((payload, dir)) = self.shared.publish(&archive, &paths) else {
-            return self.toast("Opening files is unavailable");
+            self.toast("Opening files is unavailable");
+            return None;
         };
         payload.set(Phase::Extracting);
         self.shared.opened.borrow_mut().push(payload.clone());
@@ -43,10 +48,24 @@ impl Pane {
         while payload.phase() == Phase::Extracting {
             glib::timeout_future(Duration::from_millis(50)).await;
         }
-        if payload.phase() != Phase::Ready {
-            return;
+        (payload.phase() == Phase::Ready).then(|| gio::File::for_path(dir.join(path)))
+    }
+
+    /// Opens a file in the application the user chooses, as Open With… in Nautilus: the portal's app chooser.
+    pub(super) async fn launch_with(self: Rc<Self>, path: PathBuf) {
+        let Some(file) = self.served(&path).await else { return };
+        let launcher = gtk::FileLauncher::new(Some(&file));
+        launcher.set_always_ask(true);
+        if let Err(e) = launcher.launch_future(Some(&self.window)).await
+            && !e.matches(gtk::DialogError::Dismissed)
+        {
+            self.toast(e.message());
         }
-        let file = gio::File::for_path(dir.join(&path));
+    }
+
+    /// Opens a file with its default application (see `served`).
+    pub(super) async fn launch(self: Rc<Self>, path: PathBuf) {
+        let Some(file) = self.served(&path).await else { return };
         let (attribute, flags) = (gio::FILE_ATTRIBUTE_STANDARD_CONTENT_TYPE, gio::FileQueryInfoFlags::NONE);
         let info = match file.query_info_future(attribute, flags, glib::Priority::DEFAULT).await {
             Ok(info) => info,

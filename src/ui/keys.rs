@@ -33,6 +33,7 @@ const fn list_key(
 /// Every shortcut of 8zip, in the order of the shortcuts dialog.
 pub(super) const KEYS: &[Key] = &[
     list_key("Actions", "Open", "win.open", &["Return"]),
+    list_key("Actions", "Show Context Menu", "win.context-menu", &["Menu", "<Shift>F10"]),
     key("Actions", "Copy", "win.copy", &["<Control>c"]),
     key("Actions", "Properties", "win.properties", &["<Control>i", "<Alt>Return"]),
     key("View", "Zoom In", "app.zoom-in", &["<Control>equal", "<Control>plus", "<Control>KP_Add", "ZoomIn"]),

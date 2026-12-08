@@ -2,6 +2,7 @@
 //! of them for one area (see docs/architecture.md).
 
 mod cell;
+mod context;
 mod dialogs;
 mod drag;
 mod entry;

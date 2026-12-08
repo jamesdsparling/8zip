@@ -10,6 +10,7 @@ use eightzip::{
 use gtk::{gio, glib};
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -24,6 +25,19 @@ fn folder_name(archive: &Path) -> String {
 }
 
 impl Pane {
+    /// Asks for a folder and extracts the selection there (everything when nothing is selected; see `extract_to`).
+    pub(super) fn extract_to_chosen(self: &Rc<Self>) {
+        // The window may close before the dialog does.
+        let (Some(archive), paths) = (self.archive.borrow().clone(), self.selected()) else { return };
+        let p = self.clone();
+        glib::spawn_future_local(async move {
+            let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
+            if let Some(parent) = dialog.select_folder_future(Some(&p.window)).await.ok().and_then(|f| f.path()) {
+                p.extract_to(&archive, &paths, &parent, false).await;
+            }
+        });
+    }
+
     /// Extracts `paths` (everything when empty) into `parent`: a single item as it is, several in a new folder named
     /// after the archive, or with `each` every item by itself. Returns whether it succeeded.
     pub(super) async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path, each: bool) -> bool {

@@ -114,17 +114,7 @@ impl Window {
         this.extract.connect_clicked(glib::clone!(
             #[weak(rename_to = p)]
             this.pane,
-            move |_| {
-                // The window may close before the dialog does.
-                let (Some(archive), paths) = (p.archive.borrow().clone(), p.selected()) else { return };
-                glib::spawn_future_local(async move {
-                    let dialog = gtk::FileDialog::builder().title("Extract To").accept_label("Extract").build();
-                    if let Some(parent) = dialog.select_folder_future(Some(&p.window)).await.ok().and_then(|f| f.path())
-                    {
-                        p.extract_to(&archive, &paths, &parent, false).await;
-                    }
-                });
-            }
+            move |_| p.extract_to_chosen()
         ));
         let s = shared.clone();
         this.window.connect_close_request(move |_| {
