@@ -6,6 +6,7 @@ use super::{
     keys::{add_list_keys, is_hidden},
     menu::{SHOW_HIDDEN, ZOOM_CLASSES, ZOOM_LEVEL, show_hidden, zoom_level},
     pane::Pane,
+    properties::{ls_mode, ratio_text},
 };
 use adw::prelude::*;
 use eightzip::lazyfs::{Item, Kind};
@@ -23,12 +24,6 @@ pub(super) fn item_of(object: Option<glib::Object>) -> Option<Item> {
 
 fn sorter(compare: fn(&Entry, &Entry) -> Ordering) -> gtk::Sorter {
     gtk::CustomSorter::new(move |a, b| compare(a.downcast_ref().unwrap(), b.downcast_ref().unwrap()).into()).upcast()
-}
-
-/// Sorts by a number property of `Entry`.
-fn by(property: &str) -> gtk::Sorter {
-    gtk::NumericSorter::new(Some(gtk::PropertyExpression::new(Entry::static_type(), gtk::Expression::NONE, property)))
-        .upcast()
 }
 
 /// The model of the list, the filter that hides hidden files unless `app` shows them, the selection of the sorted and
@@ -58,25 +53,166 @@ pub(super) fn list(
     (items, filter, selection, view)
 }
 
+/// The setting, and the application action that holds it, for the columns shown besides Name: the `id`s of `COLUMNS`.
+pub(super) const VISIBLE_COLUMNS: &str = "visible-columns";
+
+/// A column that can be hidden.
+struct Column {
+    /// Its name in `VISIBLE_COLUMNS`.
+    id: &'static str,
+    title: &'static str,
+    xalign: f32,
+    compare: fn(&Entry, &Entry) -> Ordering,
+    text: fn(&Entry) -> String,
+}
+
+/// The columns besides Name, in their order.
+const COLUMNS: [Column; 10] = [
+    Column { id: "size", title: "Size", xalign: 0.0, compare: |a, b| a.size().cmp(&b.size()), text: size_text },
+    Column {
+        id: "packed-size",
+        title: "Packed Size",
+        xalign: 0.0,
+        compare: |a, b| a.details().packed.cmp(&b.details().packed),
+        text: |e| {
+            e.details()
+                .packed
+                .filter(|_| e.item().kind == Kind::File)
+                .map(glib::format_size)
+                .map(Into::into)
+                .unwrap_or_default()
+        },
+    },
+    Column {
+        id: "ratio",
+        title: "Ratio",
+        xalign: 0.0,
+        compare: |a, b| ratio(a).partial_cmp(&ratio(b)).unwrap_or(Ordering::Equal),
+        text: |e| ratio(e).and_then(|_| ratio_text(e.details().packed?, e.item().size?)).unwrap_or_default(),
+    },
+    Column {
+        id: "type",
+        title: "Type",
+        xalign: 0.0,
+        compare: |a, b| a.type_text().cmp(b.type_text()),
+        text: |e| e.type_text().into(),
+    },
+    Column {
+        id: "owner",
+        title: "Owner",
+        xalign: 0.0,
+        compare: |a, b| a.details().user.cmp(&b.details().user),
+        text: |e| e.details().user.as_deref().unwrap_or_default().into(),
+    },
+    Column {
+        id: "group",
+        title: "Group",
+        xalign: 0.0,
+        compare: |a, b| a.details().group.cmp(&b.details().group),
+        text: |e| e.details().group.as_deref().unwrap_or_default().into(),
+    },
+    Column {
+        id: "permissions",
+        title: "Permissions",
+        xalign: 0.0,
+        compare: |a, b| a.details().mode.cmp(&b.details().mode),
+        text: |e| e.details().mode.map(|m| ls_mode(m, &e.item().kind)).unwrap_or_default(),
+    },
+    Column {
+        id: "method",
+        title: "Method",
+        xalign: 0.0,
+        compare: |a, b| a.details().method.cmp(&b.details().method),
+        text: |e| e.details().method.as_deref().unwrap_or_default().into(),
+    },
+    Column {
+        id: "crc",
+        title: "CRC",
+        xalign: 0.0,
+        compare: |a, b| a.details().crc.cmp(&b.details().crc),
+        text: |e| e.details().crc.map(|c| format!("{c:08X}")).unwrap_or_default(),
+    },
+    Column {
+        id: "modified",
+        title: "Modified",
+        xalign: 1.0,
+        compare: |a, b| a.item().mtime.cmp(&b.item().mtime),
+        text: modified_text,
+    },
+];
+
+/// The columns shown by default, as in Nautilus.
+pub(super) const DEFAULT_COLUMNS: [&str; 2] = ["size", "modified"];
+
+fn size_text(e: &Entry) -> String {
+    match (&e.item().kind, e.item().size) {
+        (Kind::File, Some(size)) => glib::format_size(size).into(),
+        (Kind::Dir, _) => match e.size() {
+            1 => "1 item".into(),
+            n => format!("{n} items"),
+        },
+        _ => String::new(),
+    }
+}
+
+fn modified_text(e: &Entry) -> String {
+    let Ok(time) = glib::DateTime::from_unix_local(e.mtime()) else { return String::new() };
+    let relative = glib::DateTime::now_local().ok().and_then(|now| relative_date(&time, &now));
+    relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
+}
+
+/// The packed size of a file as a share of its size.
+fn ratio(e: &Entry) -> Option<f64> {
+    let (packed, size) = (e.details().packed?, e.item().size.filter(|&s| s > 0)?);
+    (e.item().kind == Kind::File).then(|| packed as f64 / size as f64)
+}
+
+/// The ids of the columns shown besides Name.
+pub(super) fn visible_columns(app: &adw::Application) -> Vec<String> {
+    app.action_state(VISIBLE_COLUMNS).and_then(|s| s.get()).unwrap_or_else(|| DEFAULT_COLUMNS.map(Into::into).into())
+}
+
 impl Pane {
-    /// Adds the columns and the keys of the list, and follows the zoom level, hidden files and the activation of rows.
+    /// Adds the columns and the keys of the list, and follows the zoom level, hidden files, the visible columns and the
+    /// activation of rows.
     pub(super) fn connect_list(self: &Rc<Self>) {
         let view = self.view.clone();
-        self.column("Name", true, 0.0, sorter(|a, b| a.name_key().cmp(b.name_key())), |e| e.name());
-        view.sort_by_column(view.columns().item(0).and_downcast_ref(), gtk::SortType::Ascending);
-        self.column("Size", false, 0.0, by("size"), |e| match (&e.item().kind, e.item().size) {
-            (Kind::File, Some(size)) => glib::format_size(size).into(),
-            (Kind::Dir, _) => match e.size() {
-                1 => "1 item".into(),
-                n => format!("{n} items"),
-            },
-            _ => String::new(),
-        });
-        self.column("Modified", false, 1.0, sorter(|a, b| a.item().mtime.cmp(&b.item().mtime)), |e| {
-            let Ok(time) = glib::DateTime::from_unix_local(e.mtime()) else { return String::new() };
-            let relative = glib::DateTime::now_local().ok().and_then(|now| relative_date(&time, &now));
-            relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
-        });
+        // As in Nautilus, right-clicking a header offers the dialog that chooses the columns.
+        let menu = gio::Menu::new();
+        menu.append(Some("_Visible Columns…"), Some("list.visible-columns"));
+        let name = self.column("Name", true, 0.0, sorter(|a, b| a.name_key().cmp(b.name_key())), |e| e.name(), &menu);
+        view.sort_by_column(Some(&name), gtk::SortType::Ascending);
+        let columns: Vec<_> = COLUMNS
+            .iter()
+            .map(|c| (c.id, self.column(c.title, false, c.xalign, sorter(c.compare), c.text, &menu).downgrade()))
+            .collect();
+        let v = view.downgrade();
+        let name = name.downgrade();
+        let show = move |app: &adw::Application| {
+            let ids = visible_columns(app);
+            for (id, column) in &columns {
+                if let Some(column) = column.upgrade() {
+                    column.set_visible(ids.iter().any(|i| i == id));
+                }
+            }
+            // A hidden column no longer orders the list.
+            let Some(view) = v.upgrade() else { return };
+            let primary = view.sorter().and_downcast::<gtk::ColumnViewSorter>().and_then(|s| s.primary_sort_column());
+            if primary.is_none_or(|c| !c.is_visible()) {
+                view.sort_by_column(name.upgrade().as_ref(), gtk::SortType::Ascending);
+            }
+        };
+        show(&self.shared.app);
+        self.shared.app.connect_action_state_changed(Some(VISIBLE_COLUMNS), move |app, _, _| show(app));
+        let choose = gio::SimpleAction::new("visible-columns", None);
+        choose.connect_activate(glib::clone!(
+            #[weak(rename_to = p)]
+            self,
+            move |_, _| p.choose_columns()
+        ));
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&choose);
+        view.insert_action_group("list", Some(&actions));
         let v = view.downgrade();
         let zoom = move |app: &adw::Application| {
             let Some(view) = v.upgrade() else { return };
@@ -116,8 +252,16 @@ impl Pane {
         ));
     }
 
-    /// Adds a column showing `text` at `xalign`. The `main` one has the icons and expands.
-    fn column(self: &Rc<Self>, title: &str, main: bool, xalign: f32, sorter: gtk::Sorter, text: fn(&Entry) -> String) {
+    /// Adds a column showing `text` at `xalign`, with the header `menu`. The `main` one has the icons and expands.
+    fn column(
+        self: &Rc<Self>,
+        title: &str,
+        main: bool,
+        xalign: f32,
+        sorter: gtk::Sorter,
+        text: fn(&Entry) -> String,
+        menu: &gio::Menu,
+    ) -> gtk::ColumnViewColumn {
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(glib::clone!(
             #[weak(rename_to = p)]
@@ -138,15 +282,56 @@ impl Pane {
             };
             row.bind(&entry, &text(&entry), xalign);
         });
-        self.view.append_column(
-            &gtk::ColumnViewColumn::builder()
-                .title(title)
-                .factory(&factory)
-                .sorter(&sorter)
-                .expand(main)
-                .resizable(true)
-                .build(),
-        );
+        let column = gtk::ColumnViewColumn::builder()
+            .title(title)
+            .factory(&factory)
+            .sorter(&sorter)
+            .expand(main)
+            .resizable(true)
+            .header_menu(menu)
+            .build();
+        self.view.append_column(&column);
+        column
+    }
+
+    /// The dialog that shows or hides each column, as the Visible Columns dialog of Nautilus. Name is always shown.
+    fn choose_columns(&self) {
+        let rows = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+        rows.append(&adw::ActionRow::builder().title("Name").build());
+        let shown = visible_columns(&self.shared.app);
+        for column in &COLUMNS {
+            let row =
+                adw::SwitchRow::builder().title(column.title).active(shown.iter().any(|i| i == column.id)).build();
+            let id = column.id;
+            row.connect_active_notify(glib::clone!(
+                #[weak(rename_to = app)]
+                self.shared.app,
+                move |row| {
+                    let mut ids = visible_columns(&app);
+                    ids.retain(|i| i != id);
+                    if row.is_active() {
+                        ids.push(id.into());
+                    }
+                    // In the order of the columns.
+                    let ids: Vec<_> = COLUMNS.iter().map(|c| c.id).filter(|c| ids.iter().any(|i| i == c)).collect();
+                    app.change_action_state(VISIBLE_COLUMNS, &ids.to_variant());
+                }
+            ));
+            rows.append(&row);
+        }
+        let group = adw::PreferencesGroup::new();
+        group.add(&rows);
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        let content = adw::ToolbarView::builder().content(&page).build();
+        content.add_top_bar(&adw::HeaderBar::new());
+        adw::Dialog::builder()
+            .title("Visible Columns")
+            .content_width(360)
+            .content_height(480)
+            .child(&content)
+            .build()
+            .present(Some(&self.window));
     }
 
     pub(super) fn selected_items(&self) -> impl Iterator<Item = Item> {
@@ -194,8 +379,13 @@ impl Pane {
         // Each item counts once, however many entries are below it.
         let mut found = BTreeSet::new();
         let mut counts = HashMap::new();
+        // The last entry of a name, which extracting leaves, when it is there more than once.
+        let mut details = HashMap::new();
         for e in &archive.entries {
             let Ok(path) = e.item.path.strip_prefix(&dir) else { continue };
+            if path.components().count() == 1 {
+                details.insert(&e.item.path, &e.details);
+            }
             let mut parts = path.components();
             if let (Some(folder), Some(item)) = (parts.next(), parts.next())
                 && found.insert((folder, item))
@@ -204,7 +394,14 @@ impl Pane {
             }
         }
         let count = |i: &Item| counts.get(&i.path).copied().unwrap_or(0);
-        let rows: Vec<_> = archive.children(&dir).into_iter().map(|i| Entry::new(i.clone(), count(&i))).collect();
+        let rows: Vec<_> = archive
+            .children(&dir)
+            .into_iter()
+            .map(|i| {
+                let details = details.get(&i.path).map(|&d| d.clone()).unwrap_or_default();
+                Entry::new(i.clone(), count(&i), details)
+            })
+            .collect();
         self.items.splice(0, self.items.n_items(), &rows);
         self.selection.unselect_all();
         *self.dir.borrow_mut() = dir;

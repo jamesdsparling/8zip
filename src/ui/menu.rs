@@ -1,5 +1,6 @@
-//! The main menu and the application actions it holds: zoom, hidden files and quit.
+//! The main menu and the application actions it holds: zoom, hidden files and quit, and the visible columns.
 
+use super::list::{DEFAULT_COLUMNS, VISIBLE_COLUMNS};
 use crate::APP_ID;
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -37,6 +38,7 @@ pub(super) fn show_hidden(app: &adw::Application) -> bool {
 /// The application actions of the main menu and the keys: show hidden files and quit.
 pub(super) fn add_app_actions(app: &adw::Application) {
     setting_action(app, SHOW_HIDDEN, false.to_variant());
+    setting_action(app, VISIBLE_COLUMNS, DEFAULT_COLUMNS.to_variant());
     // Closing each window first lets it serve drops for a while (see `Shared::linger`).
     let quit = gio::ActionEntry::builder("quit")
         .activate(|app: &adw::Application, _, _| app.windows().iter().for_each(|w| w.close()))

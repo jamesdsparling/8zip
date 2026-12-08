@@ -1,7 +1,10 @@
 //! `Entry`, an item of the archive as a row of the list, with its columns as properties.
 
-use eightzip::lazyfs::{Item, Kind};
-use gtk::{glib, subclass::prelude::*};
+use eightzip::{
+    archive::Details,
+    lazyfs::{Item, Kind},
+};
+use gtk::{gio, glib, subclass::prelude::*};
 use std::time::UNIX_EPOCH;
 
 /// Sorts names as Nautilus does: by number where they have one, and those that start with `.` or `#` last.
@@ -17,8 +20,8 @@ glib::wrapper! {
 }
 
 impl Entry {
-    /// `count` is how many items a folder holds.
-    pub(super) fn new(item: Item, count: u64) -> Self {
+    /// `count` is how many items a folder holds; `details` are those of its entry, if the archive has one.
+    pub(super) fn new(item: Item, count: u64, details: Details) -> Self {
         let entry: Self = glib::Object::new();
         let imp = entry.imp();
         let name = item.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -28,7 +31,19 @@ impl Entry {
         imp.size.set(if item.kind == Kind::Dir { count } else { item.size.unwrap_or(0) });
         imp.mtime.set(item.mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
         let _ = imp.item.set(item);
+        let _ = imp.details.set(details);
         entry
+    }
+
+    pub(super) fn details(&self) -> &Details {
+        self.imp().details.get().expect("set in new")
+    }
+
+    /// The description of its type, such as `Plain text document`, found when first asked for.
+    pub(super) fn type_text(&self) -> &str {
+        self.imp()
+            .type_text
+            .get_or_init(|| gio::content_type_get_description(&super::properties::content_type(self.item())).into())
     }
 
     pub(super) fn item(&self) -> &Item {
@@ -42,7 +57,10 @@ impl Entry {
 
 mod imp {
     use super::NameKey;
-    use eightzip::lazyfs::{Item, Kind};
+    use eightzip::{
+        archive::Details,
+        lazyfs::{Item, Kind},
+    };
     use gtk::{gio, glib, prelude::*, subclass::prelude::*};
     use std::cell::{Cell, OnceCell, RefCell};
 
@@ -51,6 +69,8 @@ mod imp {
     pub struct Entry {
         pub item: OnceCell<Item>,
         pub key: OnceCell<NameKey>,
+        pub details: OnceCell<Details>,
+        pub type_text: OnceCell<String>,
         /// The last part of the path, as text.
         #[property(get)]
         pub name: RefCell<String>,
@@ -117,11 +137,11 @@ mod tests {
             mtime: UNIX_EPOCH + std::time::Duration::from_millis(5_500),
             executable: false,
         };
-        let file = Entry::new(item("d/a.txt", Kind::File, Some(7)), 3);
+        let file = Entry::new(item("d/a.txt", Kind::File, Some(7)), 3, Details::default());
         assert_eq!((file.name(), file.is_dir(), file.size(), file.mtime()), ("a.txt".into(), false, 7, 5));
         assert_eq!(file.property::<u64>("size"), 7);
-        let dir = Entry::new(item("d/e", Kind::Dir, None), 3);
+        let dir = Entry::new(item("d/e", Kind::Dir, None), 3, Details::default());
         assert_eq!((dir.is_dir(), dir.size()), (true, 3));
-        assert_eq!(Entry::new(item("l", Kind::Symlink, None), 3).size(), 0);
+        assert_eq!(Entry::new(item("l", Kind::Symlink, None), 3, Details::default()).size(), 0);
     }
 }

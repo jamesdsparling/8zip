@@ -40,7 +40,7 @@ fn size_text(size: u64) -> String {
 }
 
 /// The packed size as a share of the unpacked one.
-fn ratio_text(packed: u64, size: u64) -> Option<String> {
+pub(super) fn ratio_text(packed: u64, size: u64) -> Option<String> {
     (size > 0).then(|| format!("{:.0}%", packed as f64 * 100.0 / size as f64))
 }
 
@@ -81,6 +81,11 @@ fn access_text(rwx: u32, folder: bool) -> &'static str {
 
 /// `drwxr-xr-x (755)`, as `ls` writes it, and the number.
 fn mode_text(mode: u32, kind: &Kind) -> String {
+    format!("{} ({:o})", ls_mode(mode, kind), mode & 0o7777)
+}
+
+/// `drwxr-xr-x`, as `ls` writes a mode.
+pub(super) fn ls_mode(mode: u32, kind: &Kind) -> String {
     let mut text = String::from(match *kind {
         Kind::Dir => 'd',
         Kind::Symlink => 'l',
@@ -96,7 +101,7 @@ fn mode_text(mode: u32, kind: &Kind) -> String {
             None => '-',
         });
     }
-    format!("{text} ({:o})", mode & 0o7777)
+    text
 }
 
 fn date_text(time: SystemTime) -> Option<String> {
@@ -106,7 +111,7 @@ fn date_text(time: SystemTime) -> Option<String> {
 }
 
 /// The content type of an item, from its name.
-fn content_type(item: &Item) -> glib::GString {
+pub(super) fn content_type(item: &Item) -> glib::GString {
     match item.kind {
         Kind::Dir => "inode/directory".into(),
         Kind::Symlink => "inode/symlink".into(),

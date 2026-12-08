@@ -12,5 +12,10 @@
       <summary>Show hidden files</summary>
       <description>Whether the list shows items whose names start with a dot or end with a tilde, as Nautilus hides them.</description>
     </key>
+    <key name="visible-columns" type="as">
+      <default>['size', 'modified']</default>
+      <summary>Columns visible in the list</summary>
+      <description>The columns shown besides Name: size, packed-size, ratio, type, owner, group, permissions, method, crc and modified. As default-visible-columns of Nautilus.</description>
+    </key>
   </schema>
 </schemalist>
