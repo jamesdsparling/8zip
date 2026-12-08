@@ -4,7 +4,7 @@
 use super::{browse::Browsed, list::list, navigate::Visit, shared::Shared};
 use adw::prelude::*;
 use eightzip::archive::Archive;
-use gtk::gio;
+use gtk::{gio, glib};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 /// See `Pane::shown`.
@@ -65,7 +65,26 @@ impl Pane {
         loading.append(&progress);
         stack.add_named(&loading, Some("loading"));
         stack.add_named(&adw::Spinner::new(), Some("extracting"));
-        stack.add_named(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build(), Some("list"));
+        // Over the list while no row is shown, hiding its column headers as in Nautilus. Clicks go through to the list,
+        // so that its background menu still opens.
+        let folder_empty = adw::StatusPage::builder()
+            .icon_name("folder-symbolic")
+            .title("Folder is Empty")
+            .css_classes(["view"])
+            .can_target(false)
+            .build();
+        let shown = selection.clone();
+        let update = glib::clone!(
+            #[weak]
+            folder_empty,
+            move || folder_empty.set_visible(shown.n_items() == 0)
+        );
+        update();
+        selection.connect_items_changed(move |_, _, _, _| update());
+        let overlay =
+            gtk::Overlay::builder().child(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build()).build();
+        overlay.add_overlay(&folder_empty);
+        stack.add_named(&overlay, Some("list"));
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&stack));
         let jobs = gtk::Box::new(gtk::Orientation::Vertical, 0);
