@@ -278,7 +278,18 @@ impl Pane {
             keep.set_enable_vertical(false);
             keep.set_enable_horizontal(false);
             let info = scroll.map(|_| keep);
+            // After `fill`, the list itself has the focus, as in Nautilus, where no row shows the focus ring in the
+            // folder it goes to, but the next key goes on from the row selected. GTK 4.22 also focuses that row here
+            // when the list itself has the focus (newer GTK doesn't): the list gets it back, keeping its cursor there.
+            let root = self.view.root();
+            let list = root
+                .as_ref()
+                .and_then(|r| r.focus())
+                .filter(|f| f.css_name() == "listview" && f.is_ancestor(&self.view));
             self.view.scroll_to(set.minimum(), None, gtk::ListScrollFlags::FOCUS, info);
+            if let (Some(root), Some(list)) = (root, list) {
+                root.set_focus(Some(&list));
+            }
         }
         self.selection.set_selection(&set, &gtk::Bitset::new_range(0, self.selection.n_items()));
     }
