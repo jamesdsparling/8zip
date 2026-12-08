@@ -2,8 +2,9 @@
 # Before sourcing, set `out` to an existing absolute directory. Optional: E2E_SIZE "WxH" of the output (default 1600x900),
 # DARK=1 for the dark style.
 # Afterwards: a private D-Bus, XDG_RUNTIME_DIR=$run (a new directory), HOME=$out/home, WAYLAND_DISPLAY and SWAYSOCK of
-# the new sway, logs in $out/sway.log; everything stops and $run goes away on exit. `root` is the checkout.
-# Helpers: windows, wait_windows, has_app, wait_for, wait_still, use_keyboard, key, owned, app_chooser_portal,
+# the new sway, logs in $out/sway.log, the portal services on the private bus (see `portals`); everything stops and $run
+# goes away on exit. `root` is the checkout.
+# Helpers: windows, wait_windows, has_app, wait_for, wait_still, use_keyboard, key, owned, owner, app_chooser_portal,
 # pointer_start, pointer.
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 size=${E2E_SIZE:-1600x900} width=${size%x*} height=${size#*x}
@@ -86,27 +87,43 @@ owned() {
     dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:"$1" |
         grep -q 'boolean true'
 }
-# Starts xdg-desktop-portal on the private bus with only the AppChooser of xdg-desktop-portal-gtk (fetched from nixpkgs),
-# so that Open With… shows the portal's app chooser (app id xdg-desktop-portal-gtk). Other portals stay absent: GTK keeps
-# its own file chooser. Its permission store keeps the app choices in $HOME. Call it before starting the app.
-app_chooser_portal() {
-    local frontend backend
-    frontend=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal)
-    backend=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal-gtk)
-    # With XDG_DESKTOP_PORTAL_DIR set, the frontend reads portals.conf only from that directory.
+# The portal services, started by every session on the private bus: the permission store, the document portal (the
+# sandboxed drags need it; it mounts in $run/doc, which cleanup unmounts) and xdg-desktop-portal without backends (GTK
+# asks it for Settings; other portals stay absent, so GTK keeps its own file chooser). Each is started directly and
+# waited for by name: a call to a name nobody owns yet would D-Bus-activate the host's, which the session can't stop.
+# Their output goes to $out/portals.log.
+portal=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal)
+portals() {
+    # With XDG_DESKTOP_PORTAL_DIR set, the frontend reads portals.conf and *.portal only from that directory.
     mkdir -p "$run/portals"
+    printf '[preferred]\ndefault=none\n' > "$run/portals/portals.conf"
+    "$portal/libexec/xdg-permission-store" >>"$out/portals.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.impl.portal.PermissionStore
+    "$portal/libexec/xdg-document-portal" >>"$out/portals.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.portal.Documents
+    XDG_DESKTOP_PORTAL_DIR=$run/portals "$portal/libexec/xdg-desktop-portal" >>"$out/portals.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.portal.Desktop
+}
+# The unique name that owns D-Bus name $1.
+owner() {
+    dbus-send --session --print-reply=literal --dest=org.freedesktop.DBus / org.freedesktop.DBus.GetNameOwner string:"$1" |
+        tr -d ' '
+}
+# Adds the AppChooser of xdg-desktop-portal-gtk (fetched from nixpkgs) to the session's xdg-desktop-portal, so that
+# Open With… shows the portal's app chooser (app id xdg-desktop-portal-gtk). Its permission store keeps the app choices
+# in $HOME. Call it before starting the app.
+app_chooser_portal() {
+    local backend old
+    backend=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal-gtk)
     ln -sf "$backend/share/xdg-desktop-portal/portals/gtk.portal" "$run/portals/"
     printf '[preferred]\ndefault=none\norg.freedesktop.impl.portal.AppChooser=gtk\n' > "$run/portals/portals.conf"
-    # Each is started directly and waited for by name: a call to a name nobody owns yet would start the host's.
-    "$frontend/libexec/xdg-permission-store" >>"$out/portal.log" 2>&1 &
-    wait_for 10 owned org.freedesktop.impl.portal.PermissionStore
-    # It mounts in $run/doc, which cleanup unmounts.
-    "$frontend/libexec/xdg-document-portal" >>"$out/portal.log" 2>&1 &
-    wait_for 10 owned org.freedesktop.portal.Documents
-    "$backend/libexec/xdg-desktop-portal-gtk" >>"$out/portal.log" 2>&1 &
+    # GTK 3 without its accessibility bridge, which would D-Bus-activate the AT-SPI bus.
+    NO_AT_BRIDGE=1 "$backend/libexec/xdg-desktop-portal-gtk" >>"$out/portals.log" 2>&1 &
     wait_for 10 owned org.freedesktop.impl.portal.desktop.gtk
-    XDG_DESKTOP_PORTAL_DIR=$run/portals "$frontend/libexec/xdg-desktop-portal" >>"$out/portal.log" 2>&1 &
-    wait_for 10 owned org.freedesktop.portal.Desktop
+    # The frontend reads its backends only at startup: a new one takes the name over, so it never goes unowned.
+    old=$(owner org.freedesktop.portal.Desktop)
+    XDG_DESKTOP_PORTAL_DIR=$run/portals "$portal/libexec/xdg-desktop-portal" --replace >>"$out/portals.log" 2>&1 &
+    wait_for 10 eval '[ "$(owner org.freedesktop.portal.Desktop)" != "$old" ]'
 }
 # Starts one virtual pointer for the whole run (a new one per click loses presses in sway).
 pointer_start() { exec 5> >("$root/target/debug/examples/vpointer" "$width" "$height" >>"$out/pointer.log" 2>&1); }
@@ -119,3 +136,5 @@ pointer() {
     printf '%s\n' "$@" >&5
     sleep "$((ms / 1000)).$(printf %03d $((ms % 1000)))"
 }
+
+portals
