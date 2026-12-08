@@ -79,6 +79,8 @@ struct State {
     /// Open files and running reads: contents stay while there are any.
     users: u32,
     used: Instant,
+    /// The last request for contents, from the target or a file manager.
+    read: Option<Instant>,
     waker: Option<Waker>,
     /// What can be read while the rest is still being extracted.
     complete: HashSet<PathBuf>,
@@ -105,6 +107,7 @@ impl Payload {
             phase: Phase::Hover,
             users: 0,
             used: Instant::now(),
+            read: None,
             waker: None,
             complete: HashSet::new(),
             sizes: BTreeMap::new(),
@@ -195,6 +198,14 @@ impl Payload {
         .await
     }
 
+    /// Notes a request for contents (`LazyFs::in_use`).
+    fn requested(&self) {
+        self.state.lock().unwrap().read = Some(Instant::now());
+    }
+    fn read_within(&self, idle: Duration) -> bool {
+        self.state.lock().unwrap().read.is_some_and(|t| t.elapsed() < idle)
+    }
+
     fn acquire(&self) {
         self.state.lock().unwrap().users += 1;
     }
@@ -283,9 +294,9 @@ impl Nodes {
     }
 }
 
-/// Nodes (inode = number + 1) and the time of the last request for file contents.
+/// Nodes (inode = number + 1).
 #[derive(Clone)]
-struct Fs(Arc<Mutex<Nodes>>, Arc<Mutex<Option<Instant>>>);
+struct Fs(Arc<Mutex<Nodes>>);
 
 fn dir_item(path: PathBuf) -> Item {
     Item { path, kind: Kind::Dir, size: None, mtime: SystemTime::now(), executable: true }
@@ -294,9 +305,9 @@ fn dir_item(path: PathBuf) -> Item {
 impl Fs {
     /// Answers with `read(extracted file)` once the payload is ready, without blocking the session thread.
     fn serve(&self, ino: INodeNo, reply: ReplyData, read: impl Fn(&Path) -> io::Result<Vec<u8>> + Send + 'static) {
-        *self.1.lock().unwrap() = Some(Instant::now());
         let found = self.0.lock().unwrap().get(ino).and_then(|n| Some((n.payload.clone()?, n.item.path.clone())));
         let Some((payload, path)) = found else { return reply.error(Errno::ENOENT) };
+        payload.requested();
         payload.acquire();
         // Not `readable`: a failed extraction can take that back, and this thread must never wait.
         let ready = payload.phase() == Phase::Ready;
@@ -452,7 +463,7 @@ impl Filesystem for Fs {
         let path = node.item.path.clone();
         drop(nodes);
         // The document portal re-exports our files with the size it sees here: 0 would make them empty.
-        *self.1.lock().unwrap() = Some(Instant::now());
+        payload.requested();
         let fs = self.clone();
         payload.acquire();
         std::thread::spawn(move || {
@@ -565,7 +576,7 @@ impl LazyFs {
     pub fn mount(mountpoint: &Path) -> io::Result<Self> {
         fs::create_dir_all(mountpoint)?;
         let root = Node { item: dir_item(PathBuf::new()), children: BTreeMap::new(), payload: None, open: 0 };
-        let fs = Fs(Arc::default(), Arc::default());
+        let fs = Fs(Arc::default());
         fs.0.lock().unwrap().push(root);
         let mut config = Config::default();
         config.mount_options =
@@ -576,7 +587,15 @@ impl LazyFs {
 
     /// Whether a drop target read from here recently, so is probably still copying.
     pub fn in_use(&self) -> bool {
-        self.fs.1.lock().unwrap().is_some_and(|t| t.elapsed() < IDLE)
+        // Not those taken off the mount, such as a folder that is no longer browsed.
+        let nodes = self.fs.0.lock().unwrap();
+        let mut last: Option<&Arc<Payload>> = None;
+        nodes.map.values().filter_map(|n| n.payload.as_ref()).any(|p| {
+            // Nodes of one payload are next to each other.
+            let seen = last.is_some_and(|l| Arc::ptr_eq(l, p));
+            last = Some(p);
+            !seen && p.read_within(IDLE)
+        })
     }
 
     /// Publishes `items` and returns the directory holding them.
@@ -665,6 +684,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(payload.unused(Duration::ZERO) && !payload.unused(Duration::from_secs(60)));
+        assert!(lazy.in_use(), "just read");
+        lazy.unpublish(&payload);
+        assert!(!lazy.in_use(), "reads of a folder taken off the mount don't count");
         let mounted = || fs::read_to_string("/proc/mounts").unwrap().contains(&*tmp.join("mnt").to_string_lossy());
         assert!(mounted());
         lazy.detach();
