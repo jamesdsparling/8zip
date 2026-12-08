@@ -8,6 +8,7 @@ use eightzip::{
 };
 use gtk::{gio, glib};
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -124,6 +125,8 @@ impl Pane {
                 Ok(archive) => {
                     let archive = Rc::new(archive);
                     *this.archive.borrow_mut() = Some(archive.clone());
+                    // A folder of the archive shown before is none of this one's.
+                    this.dir.take();
                     this.reveal(&inside);
                     this.back.take();
                     this.forward.take();
@@ -147,28 +150,109 @@ impl Pane {
         });
     }
 
-    /// Shows a folder of the archive, which the back button returns from.
+    /// Shows a folder of the archive, which the back button returns from. As in Nautilus (`determine_new_selection` in
+    /// `nautilus-window-slot.c`), going up selects the folder it came from. Nautilus 50 also gives the folder back the
+    /// scroll position it had when it was last left, if the back button can return to it; otherwise it scrolls to the
+    /// folder it came from.
     pub(super) fn show(self: &Rc<Self>, dir: PathBuf) {
         if self.archive.borrow().is_none() {
             return;
         }
-        let from = self.dir.replace(dir.clone());
+        let from = self.dir.borrow().clone();
+        let came_from = came_from(&from, &dir);
+        let scroll =
+            came_from.as_ref().and_then(|_| self.back.borrow().iter().rev().find(|v| v.dir == dir).map(|v| v.scroll));
         if from != dir {
-            self.back.borrow_mut().push(from);
+            let visit = self.visit();
+            self.back.borrow_mut().push(visit);
             self.forward.take();
         }
-        self.fill(dir);
+        self.fill(dir.clone());
+        self.restore(came_from.into_iter().collect(), scroll);
     }
 
     /// Goes back in the folder history, or forward with `back` false. Does nothing at its end, or while another archive
-    /// opens.
+    /// opens. As in Nautilus, the folder gets back its scroll position and the selection it had when it was left; going
+    /// back up selects the folder it came from instead.
     pub(super) fn step(self: &Rc<Self>, back: bool) {
         if self.stack.visible_child_name().as_deref() != Some("list") {
             return;
         }
         let (source, other) = if back { (&self.back, &self.forward) } else { (&self.forward, &self.back) };
-        let Some(dir) = source.borrow_mut().pop() else { return };
-        other.borrow_mut().push(self.dir.replace(dir.clone()));
-        self.fill(dir);
+        let Some(visit) = source.borrow_mut().pop() else { return };
+        let left = self.visit();
+        let came_from = came_from(&left.dir, &visit.dir).filter(|_| back || visit.selected.is_empty());
+        other.borrow_mut().push(left);
+        self.fill(visit.dir);
+        self.restore(came_from.map_or(visit.selected, |c| vec![c]), Some(visit.scroll));
+    }
+
+    /// The folder shown, with its selection and scroll position, to come back to.
+    fn visit(&self) -> Visit {
+        let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
+        Visit { dir: self.dir.borrow().clone(), selected: self.selected(), scroll }
+    }
+
+    /// Selects the items at `paths` that are in the list and focuses the first of them. With `scroll`, scrolls the list
+    /// there; otherwise to that first item if it is out of view.
+    fn restore(&self, paths: Vec<PathBuf>, scroll: Option<f64>) {
+        let set = gtk::Bitset::new_empty();
+        for n in 0..self.selection.n_items() {
+            if item_of(self.selection.item(n)).is_some_and(|i| paths.contains(&i.path)) {
+                set.add(n);
+            }
+        }
+        if let Some(scroll) = scroll
+            && let Some(adjustment) = self.view.vadjustment()
+        {
+            adjustment.set_value(scroll);
+            // The list is as long as its new rows only once it has laid them out.
+            if adjustment.value() < scroll {
+                let handler = Rc::new(Cell::new(None));
+                let h = handler.clone();
+                handler.set(Some(adjustment.connect_upper_notify(move |a| {
+                    a.set_value(scroll);
+                    if let Some(h) = h.take() {
+                        a.disconnect(h);
+                    }
+                })));
+            }
+        }
+        if !set.is_empty() {
+            let keep = gtk::ScrollInfo::new();
+            keep.set_enable_vertical(false);
+            keep.set_enable_horizontal(false);
+            let info = scroll.map(|_| keep);
+            self.view.scroll_to(set.minimum(), None, gtk::ListScrollFlags::FOCUS, info);
+        }
+        self.selection.set_selection(&set, &gtk::Bitset::new_range(0, self.selection.n_items()));
+    }
+}
+
+/// A folder of the history, with what the list showed when it was left.
+pub(super) struct Visit {
+    dir: PathBuf,
+    selected: Vec<PathBuf>,
+    scroll: f64,
+}
+
+/// The folder in `to` that holds `from`, when going from `from` up to `to`.
+fn came_from(from: &Path, to: &Path) -> Option<PathBuf> {
+    let inside = from.strip_prefix(to).ok()?;
+    Some(to.join(inside.components().next()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn came_from_the_folder_below() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(came_from(&p("a/b/c"), &p("a")), Some(p("a/b")));
+        assert_eq!(came_from(&p("a/b"), &p("")), Some(p("a")));
+        assert_eq!(came_from(&p("a"), &p("a")), None);
+        assert_eq!(came_from(&p("a"), &p("a/b")), None);
+        assert_eq!(came_from(&p("ab"), &p("a")), None);
     }
 }
