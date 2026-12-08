@@ -242,13 +242,16 @@ fn item_properties(dialog: &Dialog, archive: &Archive, item: &Item) {
         dialog.label("contents", &contents_text(totals.files + totals.folders - 1, &totals));
         dialog.packed(totals.packed.filter(|_| totals.files > 0), Some(totals.size).filter(|_| !totals.size_unknown));
     } else {
-        dialog.label("size", &item.size.map_or("Unknown size".into(), size_text));
+        // Tar archives list no size for a symlink: that of its target, as in Nautilus.
+        let size = item.size.or(details.target.as_ref().map(|t| t.len() as u64));
+        dialog.label("size", &size.map_or("Unknown size".into(), size_text));
         if item.kind == Kind::File {
             dialog.packed(details.packed, item.size);
         }
+        // Not that of a folder's own entry, which holds nothing.
+        dialog.row("method", details.method.clone());
+        dialog.row("crc", details.crc.clone());
     }
-    dialog.row("method", details.method.clone());
-    dialog.row("crc", details.crc.clone());
     let hard_link = entry.and_then(|e| e.links.get(&e.name));
     let target = details.target.as_ref().or(hard_link).map(|t| t.to_string_lossy().into_owned());
     dialog.row("link_target", target);
