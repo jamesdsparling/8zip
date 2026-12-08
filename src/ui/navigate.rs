@@ -148,6 +148,8 @@ impl Pane {
                     if let Some(visit) = reload {
                         let scroll = (inside == visit.dir).then_some(visit.scroll);
                         this.fill(inside);
+                        // The loading page took the focus away; as in Nautilus, the list has it after a reload.
+                        this.view.grab_focus();
                         return this.restore(visit.selected, scroll);
                     }
                     // A folder of the archive shown before is none of this one's.
