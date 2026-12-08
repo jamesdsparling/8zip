@@ -167,6 +167,8 @@ impl Pane {
                     this.reveal(&inside);
                     this.back.take();
                     this.forward.take();
+                    // Again, as the window shows the state of the history.
+                    (this.shown.borrow())(&this);
                     if let Some(each) = extract_here
                         && this.extract_to(&archive, &[], parent, each).await
                     {
