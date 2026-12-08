@@ -49,6 +49,14 @@ export GIO_USE_VOLUME_MONITOR=unix
 export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state
 [ -z "${DARK:-}" ] || export ADW_DEBUG_COLOR_SCHEME=prefer-dark
 unset WAYLAND_DISPLAY SWAYSOCK DISPLAY DBUS_SESSION_BUS_ADDRESS
+# GTK's schemas, which its own file chooser needs (the session's portal has no FileChooser; without them the app aborts
+# when a file dialog opens). The shell lists them only under share/gsettings-schemas/gtk4-*, where GLib doesn't look, so
+# they are compiled into $run/share, which goes first in XDG_DATA_DIRS: a script's own GSETTINGS_SCHEMA_DIR adds to them.
+mkdir -p "$run/share/glib-2.0/schemas"
+for d in ${XDG_DATA_DIRS//:/ }; do cp "$d"/gsettings-schemas/gtk4-*/glib-2.0/schemas/*.gschema.xml "$run/share/glib-2.0/schemas/" 2>/dev/null || true; done
+[ -e "$run/share/glib-2.0/schemas/org.gtk.gtk4.Settings.FileChooser.gschema.xml" ] || echo "session.sh: GTK 4's schemas not found in XDG_DATA_DIRS" >&2
+glib-compile-schemas "$run/share/glib-2.0/schemas"
+export XDG_DATA_DIRS=$run/share:$XDG_DATA_DIRS
 # A session bus without the host's service files: nothing is D-Bus-activated from the host profile (gvfs, goa,
 # localsearch, apps), as activated services outlive the session. What the tests need is started as a job (see
 # `portals`). GTK uses the portal only if the bus lists it as activatable, so its only service file names a command that
