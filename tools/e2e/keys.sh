@@ -21,12 +21,12 @@ use_keyboard
 pointer_start
 start() { target/debug/8z "$out/t.7z" >>"$out/app.log" 2>&1 & wait_windows 1; wait_still; }
 start
-# Each shot keeps three parts to compare: the whole screen (all), the header bar, whose path bar shows the folder
-# (head), and the rows below the second one, where the hidden files appear (rows). The rows above can be selected or
+# Each shot keeps three parts to compare: the whole screen (all), the header bar right of the back, forward and up
+# buttons, whose path bar shows the folder (head; those buttons show the history, which differs by route), and the rows below the second one, where the hidden files appear (rows). The rows above can be selected or
 # have the focus ring, which the header and those rows never show.
 shot() {
     wait_still; grim "$out/$1.png"; grim -t ppm "$out/$1.all.ppm"
-    grim -g "0,0 1600x47" -t ppm "$out/$1.head.ppm"; grim -g "0,195 1600x200" -t ppm "$out/$1.rows.ppm"
+    grim -g "160,0 1440x47" -t ppm "$out/$1.head.ppm"; grim -g "0,195 1600x200" -t ppm "$out/$1.rows.ppm"
 }
 # Text can be drawn a few pixels differently; another screen changes hundreds. Arguments: part, shot, shot.
 alike() { [ "$(cmp -l "$out/$2.$1.ppm" "$out/$3.$1.ppm" | wc -l)" -lt 30 ]; }
