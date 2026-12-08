@@ -37,14 +37,6 @@ impl NameCell {
         label.set_xalign(xalign);
         label.set_label(text);
     }
-
-    /// Whether `x` is on the icon or the name, or near them.
-    pub(super) fn on_name(&self, x: f64) -> Option<bool> {
-        let (icon, name) = (self.first_child()?.compute_bounds(self)?, self.last_child()?.compute_bounds(self)?);
-        let area = icon.union(&name);
-        let margin = 6.0;
-        Some((area.x() - margin..area.x() + area.width() + margin).contains(&(x as f32)))
-    }
 }
 
 mod imp {

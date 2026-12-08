@@ -270,7 +270,7 @@ impl Pane {
             move |_, cell| {
                 let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
                 let row = NameCell::new(main);
-                p.add_drag(&row, cell, main);
+                p.add_drag(&row, cell);
                 p.add_context_click(&row, cell);
                 cell.set_child(Some(&row));
             }

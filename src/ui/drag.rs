@@ -199,19 +199,15 @@ impl Pane {
         }
     }
 
-    /// Drags out the selection from anywhere in a selected row, and from the icon and name (in the `main` column) of
-    /// other rows. Drags from elsewhere select.
-    pub(super) fn add_drag(self: &Rc<Self>, widget: &NameCell, cell: &gtk::ListItem, main: bool) {
+    /// Drags out the selection from anywhere in a row, after selecting the row if it isn't, as in Nautilus. A press on a
+    /// row turns the selection rectangle off until it ends, so that rectangles start only beside and below the rows.
+    pub(super) fn add_drag(self: &Rc<Self>, widget: &NameCell, cell: &gtk::ListItem) {
         let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
-        let (view, c) = (self.view.downgrade(), cell.downgrade());
-        source.connect_begin(move |source, sequence| {
-            let Some(view) = view.upgrade() else { return };
-            let on_name = || source.widget()?.downcast::<NameCell>().ok()?.on_name(source.point(sequence)?.0);
-            if c.upgrade().is_some_and(|c| c.is_selected()) || (main && on_name().unwrap_or(false)) {
+        let view = self.view.downgrade();
+        source.connect_begin(move |_, _| {
+            if let Some(view) = view.upgrade() {
                 // GTK starts no drag just after the press, so a quick one would draw a selection rectangle instead.
                 view.set_enable_rubberband(false);
-            } else {
-                source.set_state(gtk::EventSequenceState::Denied);
             }
         });
         let view = self.view.downgrade();
