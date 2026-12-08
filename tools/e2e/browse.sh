@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Browse in Files, in an isolated headless sway: the Browse button mounts the archive and Nautilus shows it, with
 # thumbnails; a file dragged out of Nautilus arrives whole; 8zip's progress has the time left and its Cancel takes the
-# folder off the mount and removes the cache; closing 8zip unmounts and removes the cache at once; after a crash the next
-# start does; above 2 GB it asks first.
+# folder off the mount and removes the cache, and a toast says browsing ended; closing 8zip unmounts and removes the
+# cache at once; quitting during an extraction cancels it and ends 8zip at once; after a crash the next start does; above
+# 2 GB it asks first.
 # Usage: tools/e2e/browse.sh [out-dir]   (screenshots and logs stay in out-dir)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -116,8 +117,28 @@ wait_for 5 sh -c "! ls -A '$cache' | grep -q ." && ok "cache removed" || bad "ca
 check not pgrep -f "7zz .*$out/slow[.]7z"
 kill -0 $pid && ok "8zip still runs"
 
+echo "== Ctrl+Q while Nautilus waits on the extraction cancels it and ends 8zip at once"
+close_nautilus
+browse_full
+wait_for 15 has_app org.gnome.Nautilus || bad "no Nautilus window"
+dir=$(folder slow.7z)
+cat "$dir/big.txt" > /dev/null 2>>"$out/cat.log" & reader=$!
+sleep 2
+pgrep -f "7zz .*$out/slow[.]7z" >/dev/null && ok "extracting" || bad "not extracting"
+swaymsg "[app_id=$app] focus" >/dev/null
+t0=${EPOCHREALTIME/./}
+key ctrl+q
+wait_for 15 sh -c "! kill -0 $pid 2>/dev/null"
+ms=$(((${EPOCHREALTIME/./} - t0) / 1000))
+[ $ms -lt 1500 ] && ok "8zip ended ${ms} ms after Ctrl+Q" || bad "8zip ended ${ms} ms after Ctrl+Q"
+if wait "$reader"; then bad "the read succeeded after quitting"; else ok "the read failed after quitting"; fi
+check not mounted
+check not cached
+check not pgrep -f "7zz .*$out/slow[.]7z"
+
 echo "== after a crash, the next start unmounts and removes the cache"
 close_nautilus
+start slow.7z
 browse_full
 wait_for 15 has_app org.gnome.Nautilus || bad "no Nautilus window"
 cat "$(folder slow.7z)/big.txt" > /dev/null 2>&1 &
