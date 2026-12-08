@@ -34,8 +34,9 @@ pub(crate) struct Pane {
     pub(super) forward: RefCell<Vec<Visit>>,
     /// The archive it last offered to the file manager, while it does.
     pub(super) browsed: RefCell<Option<Browsed>>,
-    /// Gives a folder back its scroll position once the list has laid out its rows (see `Pane::restore`).
-    pub(super) restoring: RefCell<Option<gtk::TickCallbackId>>,
+    /// Gives a folder back its scroll position once the list has laid out its rows (see `Pane::restore`), with that
+    /// position.
+    pub(super) restoring: RefCell<Option<(gtk::TickCallbackId, f64)>>,
     /// Called after it has listed a folder, so that the window can show where it is.
     pub(super) shown: RefCell<Box<Shown>>,
 }

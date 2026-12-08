@@ -189,14 +189,16 @@ impl Pane {
 
     /// The folder shown, with its selection and scroll position, to come back to.
     fn visit(&self) -> Visit {
-        let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
+        // Before a pending restore, the list is still where the previous folder left it.
+        let pending = self.restoring.borrow().as_ref().map(|(_, scroll)| *scroll);
+        let scroll = pending.unwrap_or_else(|| self.view.vadjustment().map_or(0.0, |a| a.value()));
         Visit { dir: self.dir.borrow().clone(), selected: self.selected(), scroll }
     }
 
     /// Selects the items at `paths` that are in the list and focuses the first of them. With `scroll`, scrolls the list
     /// there; otherwise to that first item if it is out of view.
     fn restore(self: &Rc<Self>, paths: Vec<PathBuf>, scroll: Option<f64>) {
-        if let Some(id) = self.restoring.take() {
+        if let Some((id, _)) = self.restoring.take() {
             id.remove();
         }
         let set = gtk::Bitset::new_empty();
@@ -226,7 +228,7 @@ impl Pane {
                     glib::ControlFlow::Break
                 }
             ));
-            *self.restoring.borrow_mut() = Some(id);
+            *self.restoring.borrow_mut() = Some((id, scroll));
         }
         if !set.is_empty() {
             let keep = gtk::ScrollInfo::new();
