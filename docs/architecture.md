@@ -86,6 +86,7 @@ touches few files:
 - `navigate.rs`: opening an archive (with its password) and moving between folders, with the back and forward history.
 - `path_bar.rs`: the path bar, the location entry and their actions.
 - `menu.rs`: the main menu and the zoom actions. `mod.rs`: what the application sets up once it starts.
-- `drag.rs`: drag-out, copying to the clipboard, and serving dropped or pasted files from the mount. `launch.rs`: opening a file in another application.
+- `drag.rs`: drag-out, copying to the clipboard, and serving dropped or pasted files from the mount. `launch.rs`:
+  opening a file in another application.
 - `extract.rs`: extraction and its progress rows. `dialogs.rs`: the dialogs that ask or warn.
 - `shared.rs`: the state all windows share, such as the mount and the copied files.

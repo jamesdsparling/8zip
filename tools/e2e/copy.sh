@@ -5,8 +5,8 @@
 #      CLICK "x y" the row to select (default "40 91")
 #      WAIT  seconds to wait for files after the paste (default 30)
 #      DARK=1 dark style, for screenshots
-# Checks that Ctrl+C in the location entry copies no files, that nothing is extracted before the paste, that the files arrive, and that the mount drops them once the
-# clipboard holds something else.
+# Checks that Ctrl+C in the location entry copies no files, that nothing is extracted before the paste, that the files
+# arrive, and that the mount drops them once the clipboard holds something else.
 set -euo pipefail
 command -v wtype >/dev/null || exec nix shell nixpkgs#wtype -c "$0" "$@"
 : "${EXPECT:?directory with the expected result}"

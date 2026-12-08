@@ -28,8 +28,8 @@ fn printable(name: &str) -> String {
     name.replace(unsafe_char, "\u{fffd}")
 }
 
-/// Sets up the application once it starts: keys, the drag mount, the clipboard, style and the zoom actions. Returns why dragging out is
-/// unavailable, if it is.
+/// Sets up the application once it starts: keys, the drag mount, the clipboard, style and the zoom actions. Returns why
+/// dragging out is unavailable, if it is.
 pub(crate) fn startup(app: &adw::Application, shared: &Rc<Shared>) -> Option<String> {
     app.set_accels_for_action("win.edit-location", &["<Control>l"]);
     app.set_accels_for_action("win.back", &["<Alt>Left"]);
