@@ -126,7 +126,9 @@ impl Pane {
     /// The bounds in the list of the row that has the focus.
     fn focused_row(&self) -> Option<gdk::Rectangle> {
         let focus = gtk::prelude::GtkWindowExt::focus(&self.window)?;
-        if focus == *self.view.upcast_ref::<gtk::Widget>() || !focus.is_ancestor(&self.view) {
+        // The rows are inside the list's own children, which have the focus themselves in an empty folder.
+        if focus.parent().is_none_or(|p| p == *self.view.upcast_ref::<gtk::Widget>()) || !focus.is_ancestor(&self.view)
+        {
             return None;
         }
         let bounds = focus.compute_bounds(&self.view)?;
