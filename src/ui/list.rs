@@ -22,8 +22,17 @@ pub(super) fn item_of(object: Option<glib::Object>) -> Option<Item> {
     Some(object?.downcast::<Entry>().ok()?.item().clone())
 }
 
+/// `compare`, with ties broken by name, as Nautilus breaks them by path (`nautilus_file_compare_for_sort` in
+/// `nautilus-file.c`): the order then never depends on the order before, the archive's or another column's.
+fn by_then_name(compare: fn(&Entry, &Entry) -> Ordering, a: &Entry, b: &Entry) -> Ordering {
+    compare(a, b).then_with(|| a.name_key().cmp(b.name_key()))
+}
+
 fn sorter(compare: fn(&Entry, &Entry) -> Ordering) -> gtk::Sorter {
-    gtk::CustomSorter::new(move |a, b| compare(a.downcast_ref().unwrap(), b.downcast_ref().unwrap()).into()).upcast()
+    gtk::CustomSorter::new(move |a, b| {
+        by_then_name(compare, a.downcast_ref().unwrap(), b.downcast_ref().unwrap()).into()
+    })
+    .upcast()
 }
 
 /// The model of the list, the filter that hides hidden files unless `app` shows them, the selection of the sorted and
@@ -296,7 +305,8 @@ impl Pane {
                 .find(|c| c.id().is_some_and(|i| i == id));
             let Some(column) = column else { return };
             let order = if reversed { gtk::SortType::Descending } else { gtk::SortType::Ascending };
-            // Clearing it first leaves the arrow on one header only, as in Nautilus.
+            // Clearing it first leaves the arrow on one header only, as in Nautilus (`real_set_sort_state`). That drops
+            // the earlier columns as later keys, which changes nothing: each column breaks its ties by name.
             view.sort_by_column(None, gtk::SortType::Ascending);
             view.sort_by_column(Some(&column), order);
         });
@@ -526,6 +536,8 @@ fn relative_date(time: &glib::DateTime, now: &glib::DateTime) -> Option<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eightzip::archive::Details;
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn relative_dates() {
@@ -545,5 +557,33 @@ mod tests {
         ] {
             assert_eq!(relative_date(&date(time), &now).as_deref(), text, "{time}");
         }
+    }
+
+    fn entry(path: &str, size: u64, secs: u64) -> Entry {
+        let mtime = UNIX_EPOCH + Duration::from_secs(secs);
+        Entry::new(
+            Item { path: path.into(), kind: Kind::File, size: Some(size), mtime, executable: false },
+            0,
+            Details::default(),
+        )
+    }
+
+    fn names(mut entries: Vec<Entry>, compare: fn(&Entry, &Entry) -> Ordering) -> Vec<String> {
+        entries.sort_by(|a, b| by_then_name(compare, a, b));
+        entries.iter().map(|e| e.name().to_string()).collect()
+    }
+
+    /// Each column orders files that tie on it by name, whatever order they come in.
+    #[test]
+    fn ties_sort_by_name() {
+        let tied = || vec![entry("c.txt", 3, 10), entry("a.txt", 3, 10), entry("b.txt", 3, 10)];
+        for column in &COLUMNS {
+            assert_eq!(names(tied(), column.compare), ["a.txt", "b.txt", "c.txt"], "{}", column.id);
+        }
+        let mixed = vec![entry("c.txt", 3, 30), entry("z.txt", 9, 10), entry("a.txt", 3, 20), entry("b.txt", 1, 40)];
+        let size = COLUMNS.iter().find(|c| c.id == "size").unwrap().compare;
+        assert_eq!(names(mixed.clone(), size), ["b.txt", "a.txt", "c.txt", "z.txt"]);
+        let modified = COLUMNS.iter().find(|c| c.id == "modified").unwrap().compare;
+        assert_eq!(names(mixed, modified), ["z.txt", "a.txt", "c.txt", "b.txt"]);
     }
 }
