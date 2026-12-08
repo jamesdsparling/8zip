@@ -33,7 +33,7 @@ impl Window {
             gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
         );
         up.set_action_name(Some("win.up"));
-        let browse = button("system-file-manager-symbolic", "Browse in Files");
+        let browse = button("folder-symbolic", "Browse in Files");
         browse.set_action_name(Some("win.browse"));
         // Not expanding, as in Nautilus: the entry's maximum width then caps the path bar too, and wider windows centre
         // it with growing margins.
