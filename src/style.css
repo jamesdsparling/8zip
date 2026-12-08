@@ -5,18 +5,19 @@ columnview {
 }
 
 /* The list reaches into the padding of the column view, so that a selection rectangle can start beside the rows, as in
- * Nautilus. The rows keep their place with margins. */
+ * Nautilus. The rows keep their place with margins. Its accent colours are grey, as in Nautilus: the selection
+ * rectangle and the focus ring of the focused row. */
 columnview > listview {
   --accent-bg-color: #959595;
+  --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
   padding: 16px 0 24px;
   border-spacing: 8px;
   margin: 0 -24px;
   min-width: 48px;
 }
 
-/* The selection rectangle, grey as in Nautilus, which sets the accent colour of its list from the grey above. */
+/* The selection rectangle, grey from the accent colours of its list, as in Nautilus. */
 columnview > listview > rubberband {
-  --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
   border-radius: 6px;
 }
 
@@ -61,6 +62,11 @@ columnview.compact > listview image {
 
 columnview.large > listview image {
   -gtk-icon-size: 64px;
+}
+
+/* The icon of a hidden file, when hidden files are shown, as in Nautilus. */
+columnview > listview image.hidden-file {
+  opacity: 0.55;
 }
 
 columnview > listview .secondary {

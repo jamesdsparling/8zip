@@ -1,6 +1,6 @@
 //! `NameCell`, the widget that shows an entry in a cell of the list: its icon and name, or the text of another column.
 
-use super::entry::Entry;
+use super::{entry::Entry, keys::is_hidden};
 use gtk::{glib, prelude::*, subclass::prelude::*};
 
 glib::wrapper! {
@@ -32,6 +32,12 @@ impl NameCell {
     pub(super) fn bind(&self, entry: &Entry, text: &str, xalign: f32) {
         if let Some(image) = self.imp().image.get() {
             image.set_from_gicon(&entry.icon());
+            // Dimmed by the style when hidden files are shown, as in Nautilus.
+            if is_hidden(&entry.name()) {
+                image.add_css_class("hidden-file");
+            } else {
+                image.remove_css_class("hidden-file");
+            }
         }
         let label = self.imp().label.get().expect("set in new");
         label.set_xalign(xalign);
