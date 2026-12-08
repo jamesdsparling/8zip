@@ -92,6 +92,9 @@ impl Window {
             w.show_path();
         });
         this.connect_path(&cancel);
+        // The list starts with the focus, as in Nautilus; otherwise GTK gives it to the first button, Open Archive, and
+        // Return would open the file chooser.
+        gtk::prelude::GtkWindowExt::set_focus(&this.window, Some(&this.pane.view));
         // The mouse's back and forward buttons, anywhere in the window, as in Nautilus.
         let click = gtk::GestureClick::builder().button(0).propagation_phase(gtk::PropagationPhase::Capture).build();
         click.connect_pressed(glib::clone!(
