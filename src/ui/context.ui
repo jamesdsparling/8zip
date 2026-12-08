@@ -41,6 +41,10 @@
         <attribute name="label">Show _Hidden Files</attribute>
         <attribute name="action">app.show-hidden</attribute>
       </item>
+      <item>
+        <attribute name="label">_Visible Columns…</attribute>
+        <attribute name="action">list.visible-columns</attribute>
+      </item>
     </section>
     <section>
       <item>
