@@ -10,11 +10,6 @@ mkdir -p "$out"
 out=$(realpath "$out")
 rm -rf "${out:?}/tree" "${out:?}/dest" && mkdir -p "$out/tree/docs" "$out/dest"
 (cd "$out/tree" && echo b > docs/b.txt && echo hello > notes.txt && echo h > .hidden.txt && rm -f ../t.7z && 7zz a -bso0 ../t.7z .)
-# GTK's own file chooser (the session's portal has no FileChooser) needs GTK's schemas, which the shell doesn't list.
-mkdir -p "$out/schemas"
-for d in ${XDG_DATA_DIRS//:/ }; do cp "$d"/gsettings-schemas/gtk4-*/glib-2.0/schemas/*.gschema.xml "$out/schemas/" 2>/dev/null || true; done
-glib-compile-schemas "$out/schemas"
-export GSETTINGS_SCHEMA_DIR=$out/schemas
 . tools/e2e/session.sh
 use_keyboard
 pointer_start
