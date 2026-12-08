@@ -88,9 +88,14 @@ impl Pane {
         self.load(gio::File::for_path(&archive.path), visit.dir.clone(), None, Some(visit));
     }
 
-    /// `open`, or with `reload`, `reload` from the folder left.
+    /// `open`, or with `reload`, `reload` from the folder left. Cancels the archive still being opened, if any: it neither
+    /// replaces this one nor resets the history once it is listed.
     fn load(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: Option<bool>, reload: Option<Visit>) {
         let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
+        let job = Arc::new(Job::default());
+        if let Some(older) = self.opening.replace(Some(job.clone())) {
+            older.cancel();
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
             let parent = path.parent().unwrap_or(Path::new("/"));
@@ -99,7 +104,7 @@ impl Pane {
                 this.stack.set_visible_child_name("extracting");
                 let extracted = this.extract_to(&archive, &[], parent, each).await;
                 // Unless another archive was opened meanwhile, or is being opened.
-                if this.stack.visible_child_name().as_deref() != Some("extracting") {
+                if job.is_cancelled() || this.stack.visible_child_name().as_deref() != Some("extracting") {
                     return;
                 }
                 if extracted {
@@ -110,9 +115,12 @@ impl Pane {
             this.loading.set_opacity(0.0);
             this.loading.set_fraction(0.0);
             this.stack.set_visible_child_name("loading");
-            let job = Arc::new(Job::default());
             let (j, bar) = (job.clone(), this.loading.clone());
             let progress = glib::timeout_add_local(Duration::from_millis(100), move || {
+                // The bar is the later archive's.
+                if j.is_cancelled() {
+                    return glib::ControlFlow::Continue;
+                }
                 // Only tar archives have progress.
                 bar.set_opacity(if j.fraction() > 0.0 { 1.0 } else { 0.0 });
                 bar.set_fraction(j.fraction());
@@ -124,15 +132,24 @@ impl Pane {
                 let opened = gio::spawn_blocking(move || j.open(&p, &pw))
                     .await
                     .unwrap_or_else(|_| Err("Could not read the archive".into()));
+                if job.is_cancelled() {
+                    break Err(None);
+                }
                 if !opened.as_ref().is_err_and(|e| e == WRONG_PASSWORD) {
                     break opened.map_err(Some);
                 }
                 match this.ask_password(&path, !password.is_empty()).await {
+                    Some(_) if job.is_cancelled() => break Err(None),
                     Some(p) => password = p,
                     None => break Err(None),
                 }
             };
             progress.remove();
+            // Another archive is being opened, or was: this one leaves the window to it.
+            if job.is_cancelled() {
+                return;
+            }
+            this.opening.take();
             let mut inside = inside;
             if let (Ok(a), Some(_)) = (&opened, &reload) {
                 inside = inside.ancestors().find(|p| exists(a, p)).unwrap_or(Path::new("")).to_path_buf();

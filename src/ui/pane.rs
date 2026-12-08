@@ -9,12 +9,13 @@ use super::{
     shared::Shared,
 };
 use adw::prelude::*;
-use eightzip::archive::Archive;
+use eightzip::archive::{Archive, Job};
 use gtk::{gio, glib, graphene, pango};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -38,6 +39,8 @@ pub(crate) struct Pane {
     /// The progress rows of its extractions.
     pub(super) jobs: gtk::Box,
     pub(super) archive: RefCell<Option<Rc<Archive>>>,
+    /// The listing of the archive being opened, while it is: a later one cancels it (see `Pane::load`).
+    pub(super) opening: RefCell<Option<Arc<Job>>>,
     pub(super) dir: RefCell<PathBuf>,
     /// The folders visited before the one shown, latest last, and those to go forward to again, next last. Both belong to
     /// the open archive.
@@ -130,6 +133,7 @@ impl Pane {
             forward: RefCell::default(),
             browsed: RefCell::default(),
             restoring: RefCell::default(),
+            opening: RefCell::default(),
             shown: RefCell::new(Box::new(|_| {})),
         });
         this.connect_list();
