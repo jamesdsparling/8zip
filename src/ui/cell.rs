@@ -17,6 +17,15 @@ impl NameCell {
         let label =
             gtk::Label::builder().xalign(0.0).hexpand(!icon).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
         if icon {
+            // As in Nautilus (`on_label_query_tooltip`), a name cut short shows in full in a tooltip.
+            label.set_has_tooltip(true);
+            label.connect_query_tooltip(|label, _, _, _, tooltip| {
+                let cut = label.layout().is_ellipsized();
+                if cut {
+                    tooltip.set_text(Some(&label.text()));
+                }
+                cut
+            });
             let image = gtk::Image::new();
             cell.append(&image);
             let _ = cell.imp().image.set(image);
