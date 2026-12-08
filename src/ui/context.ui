@@ -4,6 +4,7 @@
 <interface>
   <menu id="selection-menu">
     <section>
+      <!-- Worded for the selection when the menu opens ("Open With App"; see `label_open` in context.rs). -->
       <item>
         <attribute name="label">_Open</attribute>
         <attribute name="action">win.open</attribute>

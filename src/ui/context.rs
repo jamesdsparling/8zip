@@ -5,7 +5,7 @@
 
 use super::{list::item_of, pane::Pane};
 use adw::prelude::*;
-use eightzip::lazyfs::Kind;
+use eightzip::lazyfs::{Item, Kind};
 use gtk::{gdk, gio, glib, graphene};
 use std::rc::Rc;
 
@@ -35,6 +35,27 @@ fn popover(builder: &gtk::Builder, menu: &str, view: &gtk::ColumnView) {
             p.unparent();
         }
     });
+}
+
+/// The default application of `items` when they are all files and it is the same for each, as
+/// `nautilus_mime_get_default_application_for_files`. The type comes from the name, as the files are not extracted yet;
+/// a name that doesn't tell it has none.
+fn default_app(items: impl Iterator<Item = Item>) -> Option<gio::AppInfo> {
+    let mut found: Option<gio::AppInfo> = None;
+    for item in items {
+        let name = item.path.file_name()?;
+        let (mime, uncertain) = gio::content_type_guess(Some(name), None);
+        if item.kind != Kind::File || uncertain {
+            return None;
+        }
+        let app = gio::AppInfo::default_for_type(&mime, false)?;
+        match &found {
+            Some(f) if !f.equal(&app) => return None,
+            Some(_) => {}
+            None => found = Some(app),
+        }
+    }
+    found
 }
 
 impl Pane {
@@ -115,12 +136,31 @@ impl Pane {
             }
         };
         let Ok(popover) = popover.downcast::<gtk::PopoverMenu>() else { return };
+        if items {
+            self.label_open(&popover);
+        }
         let rect = match at {
             Some((x, y)) => gdk::Rectangle::new(x as i32, y as i32, 0, 0),
             None => self.focused_row().unwrap_or(gdk::Rectangle::new(0, 0, 0, 0)),
         };
         popover.set_pointing_to(Some(&rect));
         popover.popup();
+    }
+
+    /// Words the first item of the selection menu as Nautilus does (`update_selection_menus` in `nautilus-files-view.c`):
+    /// "Open With *App*" when the selection is files that all open in the same default application, else "Open".
+    /// Nautilus's "Open" submenu of a folder offers new tabs and windows, which 8zip doesn't have.
+    fn label_open(&self, popover: &gtk::PopoverMenu) {
+        let label = default_app(self.selected_items())
+            .map_or_else(|| "_Open".to_owned(), |app| format!("Open With {}", app.name().replace('_', "__")));
+        let Some(section) = popover.menu_model().and_then(|m| m.item_link(0, gio::MENU_LINK_SECTION)) else { return };
+        let Ok(section) = section.downcast::<gio::Menu>() else { return };
+        if section.item_attribute_value(0, gio::MENU_ATTRIBUTE_LABEL, None).and_then(|v| v.get::<String>()).as_deref()
+            != Some(label.as_str())
+        {
+            section.remove(0);
+            section.insert(0, Some(&label), Some("win.open"));
+        }
     }
 
     /// The bounds in the list of the row that has the focus.
