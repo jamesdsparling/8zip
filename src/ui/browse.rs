@@ -122,11 +122,20 @@ impl Pane {
     }
 
     /// Extracts the archive when it is first read, and again after the files were removed for not being read for `KEEP`.
-    /// Ends on Cancel, when the extraction fails, or once the pane no longer shows the archive and nothing has read it
-    /// for `IDLE`: then cancels a running extraction, takes the folder off the mount and removes the files.
+    /// Ends on Cancel, when the extraction fails, when the application's last window closes, or once the pane no longer
+    /// shows the archive and nothing has read it for `IDLE`: then cancels a running extraction, takes the folder off the
+    /// mount and removes the files. Says so if the window is still open.
     async fn serve_browse(self: Rc<Self>, archive: Rc<Archive>, payload: Arc<Payload>) {
         let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let mounted = version();
+        // Quitting ends it at once, rather than keeping the application running without a window until the extraction
+        // ends (`Shared::linger`).
+        let p = payload.clone();
+        let quit = self.shared.app.connect_window_removed(move |app, _| {
+            if app.windows().is_empty() {
+                p.set(Phase::Failed);
+            }
+        });
         // Ends it by failing reads, which also cancels the extraction (`Pane::run`).
         let (this, a, p) = (self.clone(), archive.clone(), payload.clone());
         glib::spawn_future_local(async move {
@@ -170,9 +179,17 @@ impl Pane {
         }
         let data = payload.data.clone();
         let _ = gio::spawn_blocking(move || remove_tree(&data)).await;
-        let mut browsed = self.browsed.borrow_mut();
-        if browsed.as_ref().is_some_and(|b| Arc::ptr_eq(&b.payload, &payload)) {
-            browsed.take();
+        self.shared.app.disconnect(quit);
+        {
+            let mut browsed = self.browsed.borrow_mut();
+            if browsed.as_ref().is_some_and(|b| Arc::ptr_eq(&b.payload, &payload)) {
+                browsed.take();
+            }
+        }
+        // The file manager may still show the folder, which is gone.
+        if self.window.is_visible() {
+            let name = archive.path.file_name().unwrap_or_default().to_string_lossy();
+            self.toast(&format!("Browsing {} ended", printable(&name)));
         }
     }
 }
