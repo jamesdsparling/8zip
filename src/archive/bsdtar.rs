@@ -2,7 +2,7 @@
 use super::{
     Details, Entry, Job, clean, error_text, is_tar,
     job::{Log, wait},
-    set_folders, time,
+    set_folders, share, time,
 };
 use crate::lazyfs::{Item, Kind};
 use std::{
@@ -135,6 +135,44 @@ impl<'a> Line<'a> {
     }
 }
 
+/// The owner name `raw`, as mtree escapes it, as the copy that `cache` shares.
+fn owner<'a>(cache: &mut HashMap<&'a str, Arc<str>>, raw: Option<&'a str>) -> Option<Arc<str>> {
+    raw.map(|r| share(cache, r, |r| unescape(r.as_bytes()).to_string_lossy().into_owned()))
+}
+
+/// The keywords of a line that `list_tar` reads, from one pass.
+#[derive(Default)]
+struct Keywords<'a> {
+    kind: Option<&'a str>,
+    time: Option<&'a str>,
+    mode: Option<&'a str>,
+    size: Option<&'a str>,
+    uname: Option<&'a str>,
+    gname: Option<&'a str>,
+    link: Option<&'a str>,
+}
+
+impl<'a> Line<'a> {
+    fn fields(&self) -> Keywords<'a> {
+        let mut k = Keywords::default();
+        for word in self.0.split(|b| *b == b' ').skip(1) {
+            let Some((key, value)) = std::str::from_utf8(word).ok().and_then(|w| w.split_once('=')) else { continue };
+            let field = match key {
+                "type" => &mut k.kind,
+                "time" => &mut k.time,
+                "mode" => &mut k.mode,
+                "size" => &mut k.size,
+                "uname" => &mut k.uname,
+                "gname" => &mut k.gname,
+                "link" => &mut k.link,
+                _ => continue,
+            };
+            field.get_or_insert(value);
+        }
+        k
+    }
+}
+
 fn mtree(listing: &[u8]) -> impl Iterator<Item = Line<'_>> {
     listing.split(|b| *b == b'\n').filter(|l| !l.is_empty() && !l.starts_with(b"#")).map(Line)
 }
@@ -143,34 +181,36 @@ pub(super) fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
     // mtree does not tell hard links from empty files, `-vv` lists them on stderr. With `-P` also the leading `/` of
     // absolute names, which mtree drops.
     let out = job.read_tar(Command::new("bsdtar").args(["-cPvvf", "-", "--format=mtree", "@-"]), path)?;
+    // Owners repeat: each is stored once.
+    let mut owners = HashMap::new();
     let mut entries: Vec<Entry> = mtree(&out.stdout)
         .filter_map(|line| {
-            let (name, get) = (line.name(), |key| line.get(key));
-            let kind = match get("type=")? {
+            let (name, f) = (line.name(), line.fields());
+            let kind = match f.kind? {
                 "dir" => Kind::Dir,
                 "link" => Kind::Symlink,
                 "file" => Kind::File,
                 _ => return None,
             };
-            let mtime = get("time=").and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0);
-            let mode = get("mode=").and_then(|m| u32::from_str_radix(m, 8).ok()).unwrap_or(0);
+            let mtime = f.time.and_then(|t| t.split('.').next()?.parse().ok()).unwrap_or(0);
+            let mode = f.mode.and_then(|m| u32::from_str_radix(m, 8).ok());
             Some(Entry {
                 item: Item {
                     path: clean(&name),
                     kind,
-                    size: get("size=").and_then(|s| s.parse().ok()),
+                    size: f.size.and_then(|s| s.parse().ok()),
                     mtime: time(mtime),
-                    executable: mode & 0o100 != 0,
+                    executable: mode.is_some_and(|m| m & 0o100 != 0),
                 },
                 encrypted: false,
                 links: Arc::default(),
                 rewritten: false,
                 folders: Arc::default(),
                 details: Details {
-                    mode: get("mode=").and_then(|m| u32::from_str_radix(m, 8).ok()),
-                    user: get("uname=").map(|u| unescape(u.as_bytes()).to_string_lossy().into_owned()),
-                    group: get("gname=").map(|g| unescape(g.as_bytes()).to_string_lossy().into_owned()),
-                    target: get("link=").map(|t| unescape(t.as_bytes())),
+                    mode,
+                    user: owner(&mut owners, f.uname),
+                    group: owner(&mut owners, f.gname),
+                    target: f.link.map(|t| unescape(t.as_bytes())),
                     ..Details::default()
                 },
                 name,

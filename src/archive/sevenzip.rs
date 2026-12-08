@@ -4,7 +4,7 @@ use super::{
     bsdtar::compression,
     clean, error_text, has_contents,
     job::{Log, wait},
-    mode_bits, selection, set_folders, time,
+    mode_bits, selection, set_folders, share, time,
 };
 use crate::lazyfs::{Item, Kind};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
@@ -171,70 +171,70 @@ pub(super) fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, 
     let archive_time = fs::metadata(path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let encode = |name: &str| OsString::from_vec(name.chars().map(|c| c as u8).collect());
     let mut links = HashMap::new();
+    // Methods and owners repeat: each is stored once.
+    let mut shared = HashMap::new();
+    let mut blocks = Vec::new();
     let mut entries: Vec<Entry> = text
         .split("\n\n")
         .filter_map(|block| {
-            let get = |key: &str| block.split('\n').find_map(|l| l.strip_prefix(key)?.strip_prefix(" = "));
-            let name = encode(get("Path")?);
-            if let Some(target) = get("Hard Link").filter(|t| !t.is_empty()) {
+            let f = Fields::parse(block);
+            let name = encode(f.path?);
+            if let Some(target) = f.hard_link.filter(|t| !t.is_empty()) {
                 links.insert(name.clone(), encode(target));
             }
-            let attrs = get("Attributes").unwrap_or("");
+            let attrs = f.attributes.unwrap_or("");
             let mode = attrs.split(' ').next_back().unwrap_or("");
+            let target = f.symbolic_link.filter(|t| !t.is_empty());
             // Windows symlinks have no mode, and those to directories are listed as folders.
-            let symlink = mode.starts_with('l') || get("Symbolic Link").is_some_and(|target| !target.is_empty());
-            let kind = if symlink {
+            let kind = if mode.starts_with('l') || target.is_some() {
                 Kind::Symlink
-            } else if get("Folder") == Some("+") || attrs.starts_with('D') || mode.starts_with('d') {
+            } else if f.folder == Some("+") || attrs.starts_with('D') || mode.starts_with('d') {
                 Kind::Dir
             } else {
                 Kind::File
             };
-            let mtime = get("Modified")
+            let mtime = f
+                .modified
                 .and_then(|m| {
                     let n: Vec<i32> = m.get(..19)?.split(['-', ' ', ':']).map_while(|p| p.parse().ok()).collect();
                     let [y, mo, d, h, mi, s] = n[..] else { return None };
                     gtk::glib::DateTime::from_local(y, mo, d, h, mi, s as f64).ok()
                 })
                 .map_or(archive_time, |t| time(t.to_unix()));
+            // RAR5 lists 0 for symlinks.
+            let crc = f.crc.and_then(|c| u32::from_str_radix(c, 16).ok()).filter(|c| *c != 0 || kind != Kind::Symlink);
+            blocks.push(f.block.filter(|b| !b.is_empty()));
             Some(Entry {
                 item: Item {
                     path: clean(&name),
                     kind,
-                    size: get("Size").filter(|_| !gzip).and_then(|s| s.parse().ok()),
+                    size: f.size.filter(|_| !gzip).and_then(|s| s.parse().ok()),
                     mtime,
                     executable: mode.contains('x'),
                 },
-                encrypted: get("Encrypted") == Some("+"),
+                encrypted: f.encrypted == Some("+"),
                 links: Arc::default(),
                 rewritten: false,
                 folders: Arc::default(),
                 details: Details {
-                    packed: get("Packed Size").and_then(|s| s.parse().ok()),
-                    method: get("Method").filter(|m| !m.is_empty()).map(String::from),
-                    crc: get("CRC").filter(|c| !c.is_empty()).map(String::from),
+                    packed: f.packed.and_then(|s| s.parse().ok()),
+                    method: shared_value(&mut shared, f.method),
+                    crc,
                     mode: mode_bits(mode),
-                    user: get("User").filter(|u| !u.is_empty()).map(String::from),
-                    group: get("Group").filter(|g| !g.is_empty()).map(String::from),
-                    target: get("Symbolic Link").filter(|t| !t.is_empty()).map(encode),
+                    user: shared_value(&mut shared, f.user),
+                    group: shared_value(&mut shared, f.group),
+                    target: target.map(encode),
                 },
                 name,
             })
         })
         .collect();
     // 7z lists the packed size of a solid block with its first file.
-    let blocks: Vec<Option<&str>> = text
-        .split("\n\n")
-        .filter(|b| b.split('\n').any(|l| l.starts_with("Path = ")))
-        .map(|b| b.split('\n').find_map(|l| l.strip_prefix("Block = ")).filter(|b| !b.is_empty()))
-        .collect();
-    if blocks.len() == entries.len() {
-        let mut files = HashMap::new();
-        blocks.iter().flatten().for_each(|b| *files.entry(*b).or_insert(0) += 1);
-        for (e, block) in entries.iter_mut().zip(&blocks) {
-            if block.is_some_and(|b| files[b] > 1) {
-                e.details.packed = None;
-            }
+    let mut files = HashMap::new();
+    blocks.iter().flatten().for_each(|b| *files.entry(*b).or_insert(0) += 1);
+    for (e, block) in entries.iter_mut().zip(&blocks) {
+        if block.is_some_and(|b| files[b] > 1) {
+            e.details.packed = None;
         }
     }
     set_folders(&mut entries, &[]);
@@ -279,6 +279,57 @@ pub(super) fn header(path: &Path, password: &str) -> HashMap<String, String> {
         }
     }
     header
+}
+
+/// `value`, unless empty, as the copy that `cache` shares.
+fn shared_value<'a>(cache: &mut HashMap<&'a str, Arc<str>>, value: Option<&'a str>) -> Option<Arc<str>> {
+    value.filter(|v| !v.is_empty()).map(|v| share(cache, v, |v| v.to_string()))
+}
+
+/// The values of one entry in a `-slt` listing, read in one pass: the first of each key.
+#[derive(Default)]
+struct Fields<'a> {
+    path: Option<&'a str>,
+    hard_link: Option<&'a str>,
+    symbolic_link: Option<&'a str>,
+    attributes: Option<&'a str>,
+    folder: Option<&'a str>,
+    modified: Option<&'a str>,
+    size: Option<&'a str>,
+    packed: Option<&'a str>,
+    encrypted: Option<&'a str>,
+    method: Option<&'a str>,
+    crc: Option<&'a str>,
+    user: Option<&'a str>,
+    group: Option<&'a str>,
+    block: Option<&'a str>,
+}
+
+impl<'a> Fields<'a> {
+    fn parse(block: &'a str) -> Self {
+        let mut f = Self::default();
+        for (key, value) in block.split('\n').filter_map(|l| l.split_once(" = ")) {
+            let field = match key {
+                "Path" => &mut f.path,
+                "Hard Link" => &mut f.hard_link,
+                "Symbolic Link" => &mut f.symbolic_link,
+                "Attributes" => &mut f.attributes,
+                "Folder" => &mut f.folder,
+                "Modified" => &mut f.modified,
+                "Size" => &mut f.size,
+                "Packed Size" => &mut f.packed,
+                "Encrypted" => &mut f.encrypted,
+                "Method" => &mut f.method,
+                "CRC" => &mut f.crc,
+                "User" => &mut f.user,
+                "Group" => &mut f.group,
+                "Block" => &mut f.block,
+                _ => continue,
+            };
+            field.get_or_insert(value);
+        }
+        f
+    }
 }
 
 /// The name 7zz gives a file whose name the archive doesn't store. Only its table shows it, in the last column.

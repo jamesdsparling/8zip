@@ -171,8 +171,8 @@ impl Dialog {
         let access = |shift: u32| access_text(mode >> shift & 7, folder).to_string();
         self.get::<gtk::Label>("permissions").set_text(&access(6));
         self.get::<adw::PreferencesGroup>("permissions_group").set_visible(true);
-        self.row("owner", entry.details.user.clone());
-        self.row("group", entry.details.group.clone());
+        self.row("owner", entry.details.user.as_deref().map(String::from));
+        self.row("group", entry.details.group.as_deref().map(String::from));
         if entry.details.user.is_none() {
             self.get::<adw::ActionRow>("owner").set_visible(false);
         }
@@ -249,8 +249,8 @@ fn item_properties(dialog: &Dialog, archive: &Archive, item: &Item) {
             dialog.packed(details.packed, item.size);
         }
         // Not that of a folder's own entry, which holds nothing.
-        dialog.row("method", details.method.clone());
-        dialog.row("crc", details.crc.clone());
+        dialog.row("method", details.method.as_deref().map(String::from));
+        dialog.row("crc", details.crc.map(|c| format!("{c:08X}")));
     }
     let hard_link = entry.and_then(|e| e.links.get(&e.name));
     let target = details.target.as_ref().or(hard_link).map(|t| t.to_string_lossy().into_owned());

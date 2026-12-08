@@ -46,15 +46,21 @@ pub struct Details {
     /// The compressed size. `None` also for a file in a solid block with others, as the block is compressed as a whole.
     pub packed: Option<u64>,
     /// The compression method, as the tool names it, such as `LZMA2:24` or `Deflate`.
-    pub method: Option<String>,
-    /// The CRC-32 the archive stores, in hexadecimal.
-    pub crc: Option<String>,
+    pub method: Option<Arc<str>>,
+    /// The CRC-32 the archive stores.
+    pub crc: Option<u32>,
     /// The permission bits, such as `0o644`.
     pub mode: Option<u32>,
-    pub user: Option<String>,
-    pub group: Option<String>,
+    pub user: Option<Arc<str>>,
+    pub group: Option<Arc<str>>,
     /// The target of a symlink, where the archive lists it.
     pub target: Option<OsString>,
+}
+
+/// The one shared copy of `raw` made into a string by `make`, from `cache`, which is keyed by `raw`. Many entries have
+/// the same method or owner.
+fn share<'a>(cache: &mut HashMap<&'a str, Arc<str>>, raw: &'a str, make: impl FnOnce(&str) -> String) -> Arc<str> {
+    cache.entry(raw).or_insert_with(|| make(raw).into()).clone()
 }
 
 /// The permission bits of a mode written as `ls` does, such as `-rwxr-xr-x`.
@@ -185,7 +191,9 @@ impl Archive {
     pub fn properties(&self, mut read: Properties) -> Properties {
         if read.method.is_none() && !is_tar(&self.path) {
             let mut methods: Vec<&str> = Vec::new();
-            for m in self.entries.iter().filter_map(|e| e.details.method.as_deref()) {
+            // 7zz names a method for folders too: `Store`.
+            let files = self.entries.iter().filter(|e| e.item.kind != Kind::Dir);
+            for m in files.filter_map(|e| e.details.method.as_deref()) {
                 if !methods.contains(&m) {
                     methods.push(m);
                 }
@@ -466,7 +474,7 @@ mod tests {
             let entry = |p: &str| a.entries.iter().find(|e| e.item.path == Path::new(p)).unwrap().details.clone();
             let tar = name.contains(".tar");
             assert_eq!(entry("a.txt").mode, Some(0o640), "{name}");
-            assert_eq!(entry("a.txt").crc.as_deref(), (!tar).then_some("363A3020"), "{name}");
+            assert_eq!(entry("a.txt").crc, (!tar).then_some(0x363A3020), "{name}");
             // 7zz lists the targets of links in tar archives only; 7z and zip store them as the contents.
             assert_eq!(entry("l").target, tar.then(|| "a.txt".into()), "{name}");
             if !tar {
@@ -506,6 +514,12 @@ mod tests {
             let some = a.totals(&["d/e".into(), "a.txt".into()]);
             assert_eq!((some.files, some.folders, some.size), (2, 1, 7), "{name}");
         }
+        // 7zz names `Store` for folders, which hold nothing.
+        fs::create_dir_all(tmp.join("z/sub")).unwrap();
+        fs::write(tmp.join("z/sub/big.txt"), "z".repeat(10000)).unwrap();
+        assert!(Command::new("7zz").args(["a", "-bso0", "z.zip", "z"]).current_dir(&tmp).status().unwrap().success());
+        let a = Archive::open(&tmp.join("z.zip"), "").unwrap();
+        assert_eq!(a.properties(read_properties(&a.path, "")).method.as_deref(), Some("Deflate"));
         fs::remove_dir_all(tmp).unwrap();
     }
 
