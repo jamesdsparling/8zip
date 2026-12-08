@@ -276,7 +276,7 @@ impl Pane {
             }
         };
         show(&self.shared.app);
-        self.shared.app.connect_action_state_changed(Some(VISIBLE_COLUMNS), move |app, _, _| show(app));
+        let columns = self.shared.app.connect_action_state_changed(Some(VISIBLE_COLUMNS), move |app, _, _| show(app));
         let choose = gio::SimpleAction::new("visible-columns", None);
         choose.connect_activate(glib::clone!(
             #[weak(rename_to = p)]
@@ -299,12 +299,20 @@ impl Pane {
             }
         };
         zoom(&self.shared.app);
-        self.shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |app, _, _| zoom(app));
+        let zoom = self.shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |app, _, _| zoom(app));
         let p = Rc::downgrade(self);
-        self.shared.app.connect_action_state_changed(Some(SHOW_HIDDEN), move |_, _, _| {
+        let hidden = self.shared.app.connect_action_state_changed(Some(SHOW_HIDDEN), move |_, _, _| {
             if let Some(p) = p.upgrade() {
                 p.recount();
                 p.filter.changed(gtk::FilterChange::Different);
+            }
+        });
+        // The application outlives the window: its handlers go when the window closes.
+        let app = self.shared.app.clone();
+        let handlers = RefCell::new(vec![columns, zoom, hidden]);
+        self.window.connect_unrealize(move |_| {
+            for handler in handlers.take() {
+                app.disconnect(handler);
             }
         });
         self.add_sort_action();
