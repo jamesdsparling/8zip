@@ -10,7 +10,7 @@ use super::{
 };
 use adw::prelude::*;
 use eightzip::lazyfs::{Item, Kind};
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
@@ -235,6 +235,7 @@ impl Pane {
         });
         add_list_keys(&view);
         self.add_context_menus();
+        self.add_background_click();
         // GTK would keep the row at the top in view, wherever it moves to.
         let v = view.downgrade();
         view.sorter().unwrap().connect_changed(move |_, _| {
@@ -251,6 +252,44 @@ impl Pane {
                 false => p.open_items(item_of(p.selection.item(n)).into_iter().collect()),
             }
         ));
+    }
+
+    /// As in Nautilus (`on_view_click_pressed` in `nautilus-list-base.c`), pressing blank space among the rows, below
+    /// them or beside them, unselects everything at once, before any rubber band, and gives the list the focus. Ctrl
+    /// and Shift keep the selection, for GTK's own handling; the right button is `add_context_menus`'s; the column
+    /// headers are not blank space.
+    fn add_background_click(self: &Rc<Self>) {
+        let click = gtk::GestureClick::builder().button(0).build();
+        click.connect_pressed(glib::clone!(
+            #[weak(rename_to = p)]
+            self,
+            move |click, _, x, y| {
+                if click.current_button() == gdk::BUTTON_SECONDARY {
+                    return;
+                }
+                let Some(target) = p.view.pick(x, y, gtk::PickFlags::DEFAULT) else { return };
+                // The rows' list is the column view's child named "listview"; the headers are another.
+                let mut on = Some(target);
+                let in_rows = loop {
+                    match on {
+                        Some(w) if w.is::<NameCell>() => break false,
+                        Some(w) if w.css_name() == "listview" => break true,
+                        Some(w) if w == *p.view.upcast_ref::<gtk::Widget>() => break false,
+                        Some(w) => on = w.parent(),
+                        None => break false,
+                    }
+                };
+                if !in_rows {
+                    return;
+                }
+                p.view.grab_focus();
+                let modifiers = click.current_event_state();
+                if !modifiers.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK) {
+                    p.selection.unselect_all();
+                }
+            }
+        ));
+        self.view.add_controller(click);
     }
 
     /// Adds a column showing `text` at `xalign`, with the header `menu`. The `main` one has the icons and expands.
