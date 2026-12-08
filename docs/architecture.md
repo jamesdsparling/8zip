@@ -55,6 +55,30 @@ Ctrl+C acts only while the list has the focus: application shortcuts come first,
 `tools/e2e/copy.sh` pastes into Nautilus and Dolphin. Thunar and Nemo (GTK 3) never enable Paste in the headless sway,
 not even for files copied in Nautilus.
 
+## Browse in Files: the same mount, the whole archive
+
+Browse in Files (header bar and main menu, `src/ui/browse.rs`) publishes the whole archive on the mount, in a folder
+named after it (`<n>/<archive name>`), and opens that with `org.freedesktop.FileManager1.ShowFolders`, or the default
+application for folders without it. Nautilus then brings search, tree and grid views, thumbnails and tabs; 8zip's own
+window keeps what is specific to archives. Measured in `docs/browse-in-files.md`.
+
+- As for a copy, the payload starts as `Evicted`: the first read extracts the whole archive in one pass into the cache
+  (`~/.cache/8zip/drag/<n>`, on disk, not the runtime directory, which is in memory), with the progress, the time left
+  and Cancel in 8zip's window. Nautilus reads every image in a folder for thumbnails and sniffs the type of other files,
+  so a partial extraction would rarely save anything. Above 2 GB unpacked it asks first, with the size.
+- It ends on Cancel, when the extraction fails, and once the window no longer shows the archive (closed, or another one
+  opened) and nothing has read the folder for 10 s (`lazyfs::IDLE`): a running extraction is cancelled (setting the
+  payload `Failed` makes `Pane::run` cancel the job), the folder is taken off the mount and the cache removed, partial or
+  not. While it lasts, the files are removed after 10 minutes without a read and extracted again on the next.
+- Reads keep the application running after its last window closes, as drops do (`Shared::linger`). When it ends, the mount
+  is unmounted lazily without waiting (`LazyFs::detach`): dropping the session waits up to 5 s for the connection to end,
+  which a file manager showing a folder on the mount delays for the whole 5 s. The cache goes with it.
+- After a crash the mount is left ("Transport endpoint is not connected") and so is the cache: the next start unmounts
+  and removes both, as for drags (`Shared::mount`).
+
+`tools/e2e/browse.sh` covers the folder, thumbnails, a drag out of Nautilus, Cancel, closing, the idle end, a crash and
+the question above 2 GB.
+
 ## Backends: the right tool per format, two of them
 
 `7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive/`). `7zz` lists a

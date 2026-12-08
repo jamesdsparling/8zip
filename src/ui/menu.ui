@@ -14,6 +14,12 @@
     </section>
     <section>
       <item>
+        <attribute name="label">_Browse in Files</attribute>
+        <attribute name="action">win.browse</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
         <attribute name="label">Show _Hidden Files</attribute>
         <attribute name="action">app.show-hidden</attribute>
       </item>

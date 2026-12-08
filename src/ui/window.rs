@@ -33,6 +33,8 @@ impl Window {
             gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
         );
         up.set_action_name(Some("win.up"));
+        let browse = button("system-file-manager-symbolic", "Browse in Files");
+        browse.set_action_name(Some("win.browse"));
         // Not expanding, as in Nautilus: the entry's maximum width then caps the path bar too, and wider windows centre
         // it with growing margins.
         let title = gtk::Stack::builder()
@@ -66,6 +68,7 @@ impl Window {
             .build();
         header.pack_end(&menu);
         header.pack_end(&extract);
+        header.pack_end(&browse);
         let window = adw::ApplicationWindow::builder()
             .application(&shared.app)
             .title("8zip")
@@ -84,6 +87,7 @@ impl Window {
         *this.pane.shown.borrow_mut() = Box::new(move |pane| {
             let Some(w) = w.upgrade() else { return };
             w.extract.set_sensitive(true);
+            w.enable("browse", true);
             w.enable("up", !pane.dir.borrow().as_os_str().is_empty());
             w.show_path();
         });
@@ -156,12 +160,14 @@ impl Window {
             }),
             entry("open", |w| w.pane.open_selection()),
             entry("properties", |w| w.pane.show_properties()),
+            entry("browse", |w| w.pane.browse()),
             entry("invert-selection", |w| w.pane.invert_selection()),
             entry("main-menu", |w| w.menu.popup()),
             entry("shortcuts", |w| shortcuts_dialog().present(Some(&w.window))),
             entry("close", |w| w.window.close()),
         ]);
         self.enable("up", false);
+        self.enable("browse", false);
     }
 
     fn enable(&self, action: &str, enabled: bool) {

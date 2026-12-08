@@ -1,4 +1,4 @@
-//! Read-only FUSE filesystem for drag-out: dragged entries exist immediately (names, sizes), while
+//! Read-only FUSE filesystem for drag-out, copies and Browse in Files: entries exist immediately (names, sizes), while
 //! reading a file blocks until the extraction started by the drop has finished it.
 use fuser::*;
 use std::{
@@ -176,6 +176,12 @@ impl Payload {
         true
     }
 
+    /// Whether nothing has read the contents for `idle`, and nothing is reading them.
+    pub fn unused(&self, idle: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        state.users == 0 && state.used.elapsed() >= idle
+    }
+
     /// Resolves when evicted contents are read again. The phase is then `Extracting`.
     pub async fn wanted(&self) {
         std::future::poll_fn(|cx| {
@@ -331,10 +337,15 @@ impl Fs {
         i
     }
 
-    fn add(&self, items: &[Item], payload: &Arc<Payload>) -> String {
+    /// Adds `items` in a new numbered directory, or in a directory `inside` within that, and returns its path.
+    fn add(&self, items: &[Item], payload: &Arc<Payload>, inside: Option<&OsStr>) -> PathBuf {
         let mut nodes = self.0.lock().unwrap();
-        let name = nodes.next.to_string();
-        let top = Self::child(&mut nodes, 0, name.as_ref(), dir_item(PathBuf::new()), payload);
+        let mut name = PathBuf::from(nodes.next.to_string());
+        let mut top = Self::child(&mut nodes, 0, name.as_ref(), dir_item(PathBuf::new()), payload);
+        if let Some(inside) = inside {
+            name.push(inside);
+            top = Self::child(&mut nodes, top, inside, dir_item(PathBuf::new()), payload);
+        }
         for item in items {
             if !item.path.components().all(|c| matches!(c, Component::Normal(_))) {
                 continue;
@@ -570,7 +581,20 @@ impl LazyFs {
 
     /// Publishes `items` and returns the directory holding them.
     pub fn publish(&self, items: &[Item], payload: &Arc<Payload>) -> PathBuf {
-        self.mountpoint.join(self.fs.add(items, payload))
+        self.mountpoint.join(self.fs.add(items, payload, None))
+    }
+
+    /// Publishes `items` in a directory called `name` and returns it.
+    pub fn publish_as(&self, name: &OsStr, items: &[Item], payload: &Arc<Payload>) -> PathBuf {
+        self.mountpoint.join(self.fs.add(items, payload, Some(name)))
+    }
+
+    /// Unmounts at once, for when the process is about to exit. Dropping it instead waits up to 5 s for applications
+    /// that keep the mount busy, such as a file manager showing a folder on it. Lazy, as dropping is: the mount goes
+    /// away now, and the connection ends with the process.
+    pub fn detach(self) {
+        let _ = std::process::Command::new("fusermount3").arg("-uzq").arg(&self.mountpoint).output();
+        std::mem::forget(self);
     }
 
     /// Removes everything published for `payload`.
@@ -609,6 +633,43 @@ mod tests {
         let names = names.map(std::os::unix::ffi::OsStrExt::from_bytes);
         let expected = ["a\u{fffd} (2).txt", "a\u{fffd} (3).txt", "a\u{fffd}.txt", "\u{fffd}", "\u{fffd} (2)", "ok"];
         assert_eq!(utf8_names(&names), expected);
+    }
+
+    #[test]
+    fn browsed_archives_extract_on_the_first_read() {
+        let tmp = std::env::temp_dir().join(format!("8zip-test-browse-{}", std::process::id()));
+        let lazy = LazyFs::mount(&tmp.join("mnt")).unwrap();
+        let item =
+            Item { path: "d/f".into(), kind: Kind::File, size: Some(1), mtime: SystemTime::now(), executable: false };
+        let payload = Payload::new(tmp.join("cache"));
+        payload.set(Phase::Evicted);
+        let dir = lazy.publish_as("a.7z".as_ref(), &[item], &payload);
+        assert_eq!(dir.strip_prefix(tmp.join("mnt")).unwrap().file_name().unwrap(), "a.7z");
+        assert!(dir.join("d/f").exists(), "names without extracting");
+        assert_eq!(payload.phase(), Phase::Evicted);
+        let reader = std::thread::spawn({
+            let file = dir.join("d/f");
+            move || fs::read(file).unwrap()
+        });
+        while payload.phase() == Phase::Evicted {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!payload.unused(Duration::ZERO), "a read is waiting");
+        fs::create_dir_all(tmp.join("cache/d")).unwrap();
+        fs::write(tmp.join("cache/d/f"), "x").unwrap();
+        payload.set(Phase::Ready);
+        assert_eq!(reader.join().unwrap(), b"x");
+        // The kernel sends the release of the closed file after `read` returns.
+        let closed = Instant::now();
+        while !payload.unused(Duration::ZERO) && closed.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(payload.unused(Duration::ZERO) && !payload.unused(Duration::from_secs(60)));
+        let mounted = || fs::read_to_string("/proc/mounts").unwrap().contains(&*tmp.join("mnt").to_string_lossy());
+        assert!(mounted());
+        lazy.detach();
+        assert!(!mounted());
+        remove_tree(&tmp).unwrap();
     }
 
     #[test]

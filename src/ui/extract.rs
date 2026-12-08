@@ -4,7 +4,7 @@ use super::{pane::Pane, printable};
 use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar},
-    lazyfs::{Payload, remove_tree},
+    lazyfs::{Payload, Phase, remove_tree},
     place::{place, place_each},
 };
 use gtk::{gio, glib};
@@ -162,6 +162,10 @@ impl Pane {
         let result = loop {
             if let Some(result) = job.result() {
                 break result;
+            }
+            // Browse in Files ended (`Pane::serve_browse`).
+            if payload.is_some_and(|p| p.phase() == Phase::Failed) {
+                job.cancel();
             }
             let left = job.eta().map_or("estimating time left".into(), |t| format!("{} left", duration(t)));
             label.set_label(&format!("Extracting {what} — {:.0}%, {left}", job.fraction() * 100.0));

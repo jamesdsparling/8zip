@@ -1,6 +1,7 @@
 //! The GUI. `Window` holds the header bar and a `Pane`, which shows one archive; each module adds the methods of one
 //! of them for one area (see docs/architecture.md).
 
+mod browse;
 mod cell;
 mod context;
 mod dialogs;
@@ -35,11 +36,13 @@ fn printable(name: &str) -> String {
     name.replace(unsafe_char, "\u{fffd}")
 }
 
-/// Sets up the application once it starts: keys, the drag mount, the clipboard, style and the application actions. Returns why
-/// dragging out is unavailable, if it is.
+/// Sets up the application once it starts: keys, the mount (removing what a crashed instance left), the clipboard, style
+/// and the application actions. Returns why dragging out is unavailable, if it is.
 pub(crate) fn startup(app: &adw::Application, shared: &Rc<Shared>) -> Option<String> {
     keys::set_accels(app);
     let error = shared.mount().err();
+    let s = shared.clone();
+    app.connect_shutdown(move |_| s.shut_down());
     let css = gtk::CssProvider::new();
     css.load_from_string(include_str!("../style.css"));
     let display = gdk::Display::default().expect("GTK has a display");

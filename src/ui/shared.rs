@@ -1,4 +1,4 @@
-//! State shared by all windows: the drag mount, its cache and the copied files.
+//! State shared by all windows: the mount for drags and Browse in Files, its cache and the copied files.
 
 use adw::prelude::*;
 use eightzip::{
@@ -8,6 +8,7 @@ use eightzip::{
 use gtk::{gdk, glib};
 use std::{
     cell::{Cell, RefCell},
+    ffi::OsStr,
     path::PathBuf,
     process::Command,
     rc::Rc,
@@ -51,13 +52,42 @@ impl Shared {
 
     /// Publishes `paths` on the mount and returns the directory holding them. `None` without a mount.
     pub(crate) fn publish(&self, archive: &Archive, paths: &[PathBuf]) -> Option<(Arc<Payload>, PathBuf)> {
+        self.publish_in(archive, paths, None)
+    }
+
+    /// Publishes the whole archive in a directory named after it, and returns that. `None` without a mount.
+    pub(crate) fn publish_archive(&self, archive: &Archive) -> Option<(Arc<Payload>, PathBuf)> {
+        let name = archive.path.file_name().unwrap_or("archive".as_ref());
+        self.publish_in(archive, &[], Some(name))
+    }
+
+    fn publish_in(
+        &self,
+        archive: &Archive,
+        paths: &[PathBuf],
+        name: Option<&OsStr>,
+    ) -> Option<(Arc<Payload>, PathBuf)> {
         let mount = self.mount.borrow();
+        let mount = mount.as_ref()?;
         let n = self.drags.replace(self.drags.get() + 1);
+        // On disk: the user's cache directory, not the runtime directory, which is in memory.
         let payload = Payload::new(Self::cache().join(n.to_string()));
         // Directories the archive only implies appear through their contents.
         let items: Vec<Item> = archive.below(paths).into_iter().map(|e| e.item).collect();
-        let dir = mount.as_ref()?.publish(&items, &payload);
+        let dir = match name {
+            Some(name) => mount.publish_as(name, &items, &payload),
+            None => mount.publish(&items, &payload),
+        };
         Some((payload, dir))
+    }
+
+    /// Unmounts and removes the cache when the application ends, without waiting for file managers that still show a
+    /// folder on the mount.
+    pub(crate) fn shut_down(&self) {
+        if let Some(mount) = self.mount.take() {
+            mount.detach();
+            let _ = remove_tree(&Self::cache());
+        }
     }
 
     /// Releases the copied files once the clipboard holds something else. Files never pasted are removed at once,

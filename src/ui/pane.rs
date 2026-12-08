@@ -1,7 +1,7 @@
 //! The pane: one archive, the folder shown and its history, the list, its toasts and the progress of its jobs. The
 //! modules add its methods for each area.
 
-use super::{list::list, shared::Shared};
+use super::{browse::Browsed, list::list, shared::Shared};
 use adw::prelude::*;
 use eightzip::archive::Archive;
 use gtk::gio;
@@ -32,6 +32,8 @@ pub(crate) struct Pane {
     /// the open archive.
     pub(super) back: RefCell<Vec<PathBuf>>,
     pub(super) forward: RefCell<Vec<PathBuf>>,
+    /// The archive it last offered to the file manager, while it does.
+    pub(super) browsed: RefCell<Option<Browsed>>,
     /// Called after it has listed a folder, so that the window can show where it is.
     pub(super) shown: RefCell<Box<Shown>>,
 }
@@ -79,6 +81,7 @@ impl Pane {
             dir: RefCell::default(),
             back: RefCell::default(),
             forward: RefCell::default(),
+            browsed: RefCell::default(),
             shown: RefCell::new(Box::new(|_| {})),
         });
         this.connect_list();
