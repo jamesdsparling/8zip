@@ -161,6 +161,7 @@ impl Window {
                     w.pane.show(parent);
                 }
             }),
+            entry("reload", |w| w.pane.reload()),
             entry("open", |w| w.pane.open_selection()),
             entry("properties", |w| w.pane.show_properties()),
             entry("browse", |w| w.pane.browse()),
