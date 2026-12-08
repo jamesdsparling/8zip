@@ -76,15 +76,20 @@ name gets the next free one, `a (2)`. Items that can't be moved stay in the new 
 
 `fuser` and the GTK bindings cover everything needed; nothing found so far needs another language.
 
-## GUI: one `Window`, its methods split by area
+## GUI: a `Window` with a `Pane`, their methods split by area
 
-`src/main.rs` only starts the application and handles the command-line options. The GUI is in `src/ui/`: `window.rs`
-defines `Window` and builds its widgets, and each other module adds the `Window` methods of one area, so that a feature
-touches few files:
+`src/main.rs` only starts the application and handles the command-line options. The GUI is in `src/ui/`. `window.rs`
+defines `Window`: the window, its header bar (open, up, extract, the menu, the path bar) and one `Pane`. `pane.rs`
+defines `Pane`, one archive and its view, as Nautilus's `NautilusWindowSlot`: the archive, the folder shown and its
+history, the list, its toasts and the progress rows of its jobs. After listing a folder the pane calls `Pane::shown`,
+through which the window updates its header. Each other module adds the `Pane` or `Window` methods of one area, so that
+a feature touches few files:
 
-- `list.rs`: the list model, columns, cells, sorting, zoom classes, selection and filling a folder.
+- `entry.rs`: `Entry`, a row of the list, a `glib::Object` with the columns as properties (`name`, `is-dir`, `size`,
+  `mtime`, `icon`). `cell.rs`: `NameCell`, the widget of a cell (icon and label), which drags start from.
+- `list.rs`: the list model, columns, sorting, zoom classes, selection and filling a folder.
 - `navigate.rs`: opening an archive (with its password) and moving between folders, with the back and forward history.
-- `path_bar.rs`: the path bar, the location entry and their actions.
+- `path_bar.rs` (`Window`): the path bar, the location entry and their actions.
 - `menu.rs`: the main menu and the zoom actions. `mod.rs`: what the application sets up once it starts.
 - `drag.rs`: drag-out, copying to the clipboard, and serving dropped or pasted files from the mount. `launch.rs`:
   opening a file in another application.
