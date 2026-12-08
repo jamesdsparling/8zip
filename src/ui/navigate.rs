@@ -238,8 +238,9 @@ impl Pane {
         Visit { dir: self.dir.borrow().clone(), selected: self.selected(), scroll }
     }
 
-    /// Selects the items at `paths` that are in the list and focuses the first of them. With `scroll`, scrolls the list
-    /// there; otherwise to that first item if it is out of view.
+    /// Selects the items at `paths` that are in the list and puts the list's cursor on the first of them, focusing it
+    /// only if a row had the focus. With `scroll`, scrolls the list there; otherwise to that first item if it is out of
+    /// view.
     fn restore(self: &Rc<Self>, paths: Vec<PathBuf>, scroll: Option<f64>) {
         if let Some((id, _)) = self.restoring.take() {
             id.remove();
