@@ -1,0 +1,87 @@
+# An isolated headless sway for the e2e scripts: sourced, never run. Inside `nix develop .#e2e`.
+# Before sourcing, set `out` to an existing absolute directory. Optional: E2E_SIZE "WxH" of the output (default 1600x900),
+# DARK=1 for the dark style.
+# Afterwards: a private D-Bus, XDG_RUNTIME_DIR=$run (a new directory), HOME=$out/home, WAYLAND_DISPLAY and SWAYSOCK of
+# the new sway, logs in $out/sway.log; everything stops and $run goes away on exit. `root` is the checkout.
+# Helpers: windows, wait_windows, has_app, wait_for, wait_still, use_keyboard, key, pointer_start, pointer.
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+size=${E2E_SIZE:-1600x900} width=${size%x*} height=${size#*x}
+run=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/8zip-e2e.XXXX")
+mkdir -p "$out/home"
+cleanup() {
+    kill $(jobs -p) $(cat "$run/buspid" 2>/dev/null) 2>/dev/null || true
+    sleep 0.5
+    # Helpers (gvfs, document portal, our own mount) may have mounted FUSE filesystems in here: never delete through them.
+    awk -v r="$run/" 'index($2, r) == 1 { print $2 }' /proc/mounts | while read -r m; do fusermount3 -uz "$m" || true; done
+    if grep -q " $run/" /proc/mounts; then echo "still mounted, leaving $run" >&2; else rm -rf --one-file-system "${run:?}"; fi
+}
+trap cleanup EXIT
+cat > "$run/sway.conf" <<CONF
+output HEADLESS-1 resolution ${width}x$height position 0 0
+default_border none
+xwayland disable
+exec sh -c 'echo "\$WAYLAND_DISPLAY \$SWAYSOCK" > $run/ready'
+CONF
+export XDG_RUNTIME_DIR=$run HOME=$out/home GSETTINGS_BACKEND=memory GTK_A11Y=none GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland
+export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state
+[ -z "${DARK:-}" ] || export ADW_DEBUG_COLOR_SCHEME=prefer-dark
+unset WAYLAND_DISPLAY SWAYSOCK DISPLAY DBUS_SESSION_BUS_ADDRESS
+dbus-daemon --session --fork --print-address=3 --print-pid=4 3>"$run/bus" 4>"$run/buspid"
+export DBUS_SESSION_BUS_ADDRESS; DBUS_SESSION_BUS_ADDRESS=$(cat "$run/bus")
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$run/sway.conf" >"$out/sway.log" 2>&1 &
+for _ in $(seq 50); do [ -s "$run/ready" ] && break; sleep 0.1; done
+read -r WAYLAND_DISPLAY SWAYSOCK < "$run/ready"; export WAYLAND_DISPLAY SWAYSOCK
+
+# The number of windows.
+windows() { swaymsg -t get_tree | jq '[.. | objects | select(.pid? and .app_id?)] | length'; }
+# Waits up to 15 s until there are at least $1 windows.
+wait_windows() { for _ in $(seq 150); do [ "$(windows)" -ge "$1" ] && return; sleep 0.1; done; echo "window $1 never appeared"; return 1; }
+# Whether a window with app id $1 is open.
+has_app() { swaymsg -t get_tree | jq -e --arg a "$1" 'any(.. | objects; .app_id? == $a)' >/dev/null; }
+# Runs a command every 0.1 s until it succeeds, for up to $1 seconds; fails if it never does.
+wait_for() {
+    local deadline=$((SECONDS + $1)); shift
+    until "$@"; do [ $SECONDS -lt $deadline ] || return 1; sleep 0.1; done
+}
+# Waits until the screen stops changing (two equal frames 0.3 s apart), for up to $1 seconds (default 5), so that
+# windows have drawn their contents. A blinking text cursor or a spinner can keep it waiting the whole time. Logs how
+# long it waited in $out/still.log.
+wait_still() {
+    local start=${EPOCHREALTIME/./} deadline=$((SECONDS + ${1:-5})) a=$run/still-a.ppm b=$run/still-b.ppm r=timeout
+    grim -t ppm "$a" 2>/dev/null || return 0
+    while [ $SECONDS -lt $deadline ]; do
+        sleep 0.3
+        grim -t ppm "$b" 2>/dev/null || return 0
+        cmp -s "$a" "$b" && { r=still; break; }
+        mv "$b" "$a"
+    done
+    echo "$r after $(((${EPOCHREALTIME/./} - start) / 1000)) ms (${FUNCNAME[1]}:${BASH_LINENO[0]})" >> "$out/still.log"
+}
+
+# Sets `wtype` and keeps one virtual keyboard for the whole run: without it, the seat loses its keyboard after each
+# `wtype` and clients can miss the next key presses.
+use_keyboard() {
+    wtype=$(command -v wtype || echo "$(nix build --no-link --print-out-paths nixpkgs#wtype)/bin/wtype")
+    "$wtype" -k Escape -s 6000000 &
+}
+# Presses one key combination written as in `ctrl+shift+t`, `alt+Left`, `Escape` (key names are xkb keysyms), with
+# pauses around the modifiers, which apps can miss otherwise.
+key() {
+    local parts m args=() up=()
+    IFS=+ read -ra parts <<< "$1"
+    for m in "${parts[@]:0:${#parts[@]}-1}"; do args+=(-M "$m"); up=(-m "$m" "${up[@]}"); done
+    [ ${#up[@]} = 0 ] || args+=(-s 300)
+    args+=(-k "${parts[-1]}")
+    [ ${#up[@]} = 0 ] || args+=(-s 300 "${up[@]}")
+    "$wtype" "${args[@]}"
+}
+# Starts one virtual pointer for the whole run (a new one per click loses presses in sway).
+pointer_start() { exec 5> >("$root/target/debug/examples/vpointer" "$width" "$height" >>"$out/pointer.log" 2>&1); }
+# Sends `examples/vpointer` commands (`move X Y`, `press [BUTTON]`, `release [BUTTON]`, `sleep MS`), one per argument,
+# and returns once they have run.
+pointer() {
+    local c ms=100
+    for c in "$@"; do case $c in "sleep "*) ms=$((ms + ${c#sleep })) ;; *) ms=$((ms + 20)) ;; esac; done
+    printf '%s\n' "$@" >&5
+    sleep "$((ms / 1000)).$(printf %03d $((ms % 1000)))"
+}
