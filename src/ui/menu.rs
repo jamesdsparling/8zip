@@ -12,7 +12,8 @@ pub(super) const ZOOM_STANDARD: i32 = 1;
 /// The style class of the list at each zoom level (see style.css).
 pub(super) const ZOOM_CLASSES: [&str; 3] = ["compact", "standard", "large"];
 
-/// The main menu (see menu.ui): the icon size buttons, as in the view menu of Nautilus, hidden files and the shortcuts.
+/// The main menu (see menu.ui): the icon size buttons and the sort options, as in the view menu of Nautilus, hidden
+/// files and the shortcuts.
 pub(super) fn main_menu() -> gtk::PopoverMenu {
     gtk::Builder::from_string(include_str!("menu.ui")).object("menu").expect("menu.ui has the menu")
 }

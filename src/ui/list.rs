@@ -167,6 +167,21 @@ fn ratio(e: &Entry) -> Option<f64> {
     (e.item().kind == Kind::File).then(|| packed as f64 / size as f64)
 }
 
+/// The id of the Name column.
+const NAME: &str = "name";
+
+/// The window action of the sort options of the main menu (see `Pane::add_sort_action`).
+const SORT: &str = "sort";
+
+/// The state of `SORT`: the id of the column that orders `view` and whether its order is reversed.
+fn sort_state(view: &gtk::ColumnView) -> glib::Variant {
+    let sorter = view.sorter().and_downcast::<gtk::ColumnViewSorter>();
+    let primary = sorter.as_ref().and_then(|s| s.primary_sort_column());
+    let id = primary.and_then(|c| c.id()).map_or_else(String::new, Into::into);
+    let reversed = sorter.is_some_and(|s| s.primary_sort_order() == gtk::SortType::Descending);
+    (id, reversed).to_variant()
+}
+
 /// The ids of the columns shown besides Name.
 pub(super) fn visible_columns(app: &adw::Application) -> Vec<String> {
     app.action_state(VISIBLE_COLUMNS).and_then(|s| s.get()).unwrap_or_else(|| DEFAULT_COLUMNS.map(Into::into).into())
@@ -181,10 +196,16 @@ impl Pane {
         let menu = gio::Menu::new();
         menu.append(Some("_Visible Columns…"), Some("list.visible-columns"));
         let name = self.column("Name", true, 0.0, sorter(|a, b| a.name_key().cmp(b.name_key())), |e| e.name(), &menu);
+        // The ids name the columns in the state of the sort action.
+        name.set_id(Some(NAME));
         view.sort_by_column(Some(&name), gtk::SortType::Ascending);
         let columns: Vec<_> = COLUMNS
             .iter()
-            .map(|c| (c.id, self.column(c.title, false, c.xalign, sorter(c.compare), c.text, &menu).downgrade()))
+            .map(|c| {
+                let column = self.column(c.title, false, c.xalign, sorter(c.compare), c.text, &menu);
+                column.set_id(Some(c.id));
+                (c.id, column.downgrade())
+            })
             .collect();
         let v = view.downgrade();
         let name = name.downgrade();
@@ -233,6 +254,7 @@ impl Pane {
                 f.changed(gtk::FilterChange::Different);
             }
         });
+        self.add_sort_action();
         add_list_keys(&view);
         self.add_context_menus();
         self.add_background_click();
@@ -252,6 +274,39 @@ impl Pane {
                 false => p.open_items(item_of(p.selection.item(n)).into_iter().collect()),
             }
         ));
+    }
+
+    /// The window action `SORT` of the sort options of the main menu (see menu.ui). Its state is the column that orders
+    /// the list and whether the order is reversed, as `view.sort` in Nautilus (`real_get_sort_state` and
+    /// `real_set_sort_state` in `nautilus-list-view.c`): choosing an option sorts by that column, even a hidden one, and
+    /// clicking a header changes the option checked.
+    fn add_sort_action(self: &Rc<Self>) {
+        let view = &self.view;
+        let action =
+            gio::SimpleAction::new_stateful(SORT, Some(glib::VariantTy::new("(sb)").unwrap()), &sort_state(view));
+        let v = view.downgrade();
+        action.connect_change_state(move |_, state| {
+            let (Some(view), Some((id, reversed))) = (v.upgrade(), state.and_then(|s| s.get::<(String, bool)>()))
+            else {
+                return;
+            };
+            let columns = view.columns();
+            let column = (0..columns.n_items())
+                .filter_map(|n| columns.item(n).and_downcast::<gtk::ColumnViewColumn>())
+                .find(|c| c.id().is_some_and(|i| i == id));
+            let Some(column) = column else { return };
+            let order = if reversed { gtk::SortType::Descending } else { gtk::SortType::Ascending };
+            // Clearing it first leaves the arrow on one header only, as in Nautilus.
+            view.sort_by_column(None, gtk::SortType::Ascending);
+            view.sort_by_column(Some(&column), order);
+        });
+        let (v, a) = (view.downgrade(), action.downgrade());
+        view.sorter().unwrap().connect_changed(move |_, _| {
+            if let (Some(view), Some(action)) = (v.upgrade(), a.upgrade()) {
+                action.set_state(&sort_state(&view));
+            }
+        });
+        self.window.add_action(&action);
     }
 
     /// As in Nautilus (`on_view_click_pressed` in `nautilus-list-base.c`), pressing blank space among the rows, below

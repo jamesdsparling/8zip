@@ -12,6 +12,40 @@
         <attribute name="custom">zoom-in</attribute>
       </item>
     </section>
+    <!-- The sort options of Nautilus (nautilus-toolbar-view-menu.ui): the column and whether its order is reversed. -->
+    <section>
+      <attribute name="label">Sort</attribute>
+      <item>
+        <attribute name="label">_A-Z</attribute>
+        <attribute name="action">win.sort</attribute>
+        <attribute name="target" type="(sb)">('name',false)</attribute>
+      </item>
+      <item>
+        <attribute name="label">_Z-A</attribute>
+        <attribute name="action">win.sort</attribute>
+        <attribute name="target" type="(sb)">('name',true)</attribute>
+      </item>
+      <item>
+        <attribute name="label">Last _Modified</attribute>
+        <attribute name="action">win.sort</attribute>
+        <attribute name="target" type="(sb)">('modified',true)</attribute>
+      </item>
+      <item>
+        <attribute name="label">_First Modified</attribute>
+        <attribute name="action">win.sort</attribute>
+        <attribute name="target" type="(sb)">('modified',false)</attribute>
+      </item>
+      <item>
+        <attribute name="label">_Size</attribute>
+        <attribute name="action">win.sort</attribute>
+        <attribute name="target" type="(sb)">('size',true)</attribute>
+      </item>
+      <item>
+        <attribute name="label">_Type</attribute>
+        <attribute name="action">win.sort</attribute>
+        <attribute name="target" type="(sb)">('type',false)</attribute>
+      </item>
+    </section>
     <section>
       <item>
         <attribute name="label">_Browse in Files</attribute>
