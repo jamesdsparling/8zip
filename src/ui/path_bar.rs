@@ -88,28 +88,30 @@ fn path_button(name: &str, root: Option<(glib::GString, gio::Icon)>, current: bo
 impl Window {
     /// Connects the path bar and its entry. `cancel` closes the entry.
     pub(super) fn connect_path(self: &Rc<Self>, cancel: &gtk::Button) {
-        let action = |name: &str, run: fn(&Rc<Self>)| {
-            let action = gio::SimpleAction::new(name, None);
+        let entry = |name: &str, run: fn(&Rc<Self>)| {
             let w = Rc::downgrade(self);
-            action.connect_activate(move |_, _| {
-                if let Some(w) = w.upgrade() {
-                    run(&w);
-                }
-            });
-            self.window.add_action(&action);
+            gio::ActionEntry::builder(name)
+                .activate(move |_: &adw::ApplicationWindow, _, _| {
+                    if let Some(w) = w.upgrade() {
+                        run(&w);
+                    }
+                })
+                .build()
         };
-        action("edit-location", |w| {
-            let path = w.pane.location().unwrap_or_else(glib::home_dir);
-            w.entry.set_text(&path.to_string_lossy());
-            w.header.set_visible_child_name("entry");
-            w.entry.grab_focus();
-        });
-        action("copy-location", |w| {
-            if let Some(path) = w.pane.location() {
-                w.window.clipboard().set_text(&path.to_string_lossy());
-            }
-        });
-        action("select-all", |w| _ = w.pane.selection.select_all());
+        self.window.add_action_entries([
+            entry("edit-location", |w| {
+                let path = w.pane.location().unwrap_or_else(glib::home_dir);
+                w.entry.set_text(&path.to_string_lossy());
+                w.header.set_visible_child_name("entry");
+                w.entry.grab_focus();
+            }),
+            entry("copy-location", |w| {
+                if let Some(path) = w.pane.location() {
+                    w.window.clipboard().set_text(&path.to_string_lossy());
+                }
+            }),
+            entry("select-all", |w| _ = w.pane.selection.select_all()),
+        ]);
         let w = Rc::downgrade(self);
         let update = move |entry: &gtk::Entry| {
             let Some(w) = w.upgrade() else { return };

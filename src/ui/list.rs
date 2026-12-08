@@ -3,7 +3,8 @@
 use super::{
     cell::NameCell,
     entry::Entry,
-    menu::{ZOOM_CLASSES, ZOOM_LEVEL, zoom_level},
+    keys::{add_list_keys, is_hidden},
+    menu::{SHOW_HIDDEN, ZOOM_CLASSES, ZOOM_LEVEL, show_hidden, zoom_level},
     pane::Pane,
 };
 use adw::prelude::*;
@@ -30,9 +31,17 @@ fn by(property: &str) -> gtk::Sorter {
         .upcast()
 }
 
-/// The model of the list, sorted with folders first, its selection and the view.
-pub(super) fn list() -> (gio::ListStore, gtk::MultiSelection, gtk::ColumnView) {
+/// The model of the list, the filter that hides hidden files unless `app` shows them, the selection of the sorted and
+/// filtered rows, with folders first, and the view.
+pub(super) fn list(
+    app: &adw::Application,
+) -> (gio::ListStore, gtk::CustomFilter, gtk::MultiSelection, gtk::ColumnView) {
     let items = gio::ListStore::new::<Entry>();
+    let a = app.downgrade();
+    let filter = gtk::CustomFilter::new(move |e| {
+        a.upgrade().is_some_and(|a| show_hidden(&a)) || !is_hidden(&e.downcast_ref::<Entry>().unwrap().name())
+    });
+    let shown = gtk::FilterListModel::new(Some(items.clone()), Some(filter.clone()));
     let view = gtk::ColumnView::builder().enable_rubberband(true).build();
     // Folders stay first when the order of a column is reversed.
     let order = gtk::MultiSorter::new();
@@ -44,13 +53,13 @@ pub(super) fn list() -> (gio::ListStore, gtk::MultiSelection, gtk::ColumnView) {
     folders.set_sort_order(gtk::SortType::Descending);
     order.append(folders);
     order.append(view.sorter().unwrap());
-    let selection = gtk::MultiSelection::new(Some(gtk::SortListModel::new(Some(items.clone()), Some(order))));
+    let selection = gtk::MultiSelection::new(Some(gtk::SortListModel::new(Some(shown), Some(order))));
     view.set_model(Some(&selection));
-    (items, selection, view)
+    (items, filter, selection, view)
 }
 
 impl Pane {
-    /// Adds the columns, and follows the zoom level and the activation of rows.
+    /// Adds the columns and the keys of the list, and follows the zoom level, hidden files and the activation of rows.
     pub(super) fn connect_list(self: &Rc<Self>) {
         let view = self.view.clone();
         self.column("Name", true, 0.0, sorter(|a, b| a.name_key().cmp(b.name_key())), |e| e.name());
@@ -82,6 +91,13 @@ impl Pane {
         };
         zoom(&self.shared.app);
         self.shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |app, _, _| zoom(app));
+        let f = self.filter.downgrade();
+        self.shared.app.connect_action_state_changed(Some(SHOW_HIDDEN), move |_, _, _| {
+            if let Some(f) = f.upgrade() {
+                f.changed(gtk::FilterChange::Different);
+            }
+        });
+        add_list_keys(&view);
         // GTK would keep the row at the top in view, wherever it moves to.
         let v = view.downgrade();
         view.sorter().unwrap().connect_changed(move |_, _| {
@@ -89,13 +105,13 @@ impl Pane {
                 view.scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
             }
         });
+        // As in Nautilus, a row of the selection opens the whole selection.
         view.connect_activate(glib::clone!(
             #[weak(rename_to = p)]
             self,
-            move |_, n| match item_of(p.selection.item(n)) {
-                Some(i) if i.kind == Kind::Dir => p.show(i.path),
-                Some(i) if i.kind == Kind::File => _ = glib::spawn_future_local(p.launch(i.path)),
-                _ => {}
+            move |_, n| match p.selection.is_selected(n) {
+                true => p.open_selection(),
+                false => p.open_items(item_of(p.selection.item(n)).into_iter().collect()),
             }
         ));
     }
@@ -140,6 +156,36 @@ impl Pane {
 
     pub(super) fn selected(&self) -> Vec<PathBuf> {
         self.selected_items().map(|i| i.path).collect()
+    }
+
+    /// Opens the selected items (see `open_items`).
+    pub(super) fn open_selection(self: &Rc<Self>) {
+        self.open_items(self.selected_items().collect());
+    }
+
+    /// Shows a folder, if it is the only item; otherwise opens each file in its application, one after the other.
+    fn open_items(self: &Rc<Self>, items: Vec<Item>) {
+        if let [i] = &items[..]
+            && i.kind == Kind::Dir
+        {
+            return self.show(i.path.clone());
+        }
+        let files: Vec<_> = items.into_iter().filter(|i| i.kind == Kind::File).map(|i| i.path).collect();
+        let p = self.clone();
+        glib::spawn_future_local(async move {
+            for path in files {
+                p.clone().launch(path).await;
+            }
+        });
+    }
+
+    /// Selects the items that are not selected, and unselects the others.
+    pub(super) fn invert_selection(&self) {
+        let n = self.selection.n_items();
+        let selected = self.selection.selection();
+        let all = gtk::Bitset::new_range(0, n);
+        all.subtract(&selected);
+        self.selection.set_selection(&all, &gtk::Bitset::new_range(0, n));
     }
 
     /// Lists a folder of the archive.

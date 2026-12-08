@@ -90,7 +90,9 @@ a feature touches few files:
 - `list.rs`: the list model, columns, sorting, zoom classes, selection and filling a folder.
 - `navigate.rs`: opening an archive (with its password) and moving between folders, with the back and forward history.
 - `path_bar.rs` (`Window`): the path bar, the location entry and their actions.
-- `menu.rs`: the main menu and the zoom actions. `mod.rs`: what the application sets up once it starts.
+- `menu.rs` and `menu.ui`: the main menu and the application actions (zoom, hidden files, quit). `keys.rs`: the
+  keyboard shortcuts, one table that sets the keys of the actions and fills the shortcuts dialog. Actions are declared
+  with `gio::ActionEntry` lists; menus are GtkBuilder `.ui` files. `mod.rs`: what the application sets up once it starts.
 - `drag.rs`: drag-out, copying to the clipboard, and serving dropped or pasted files from the mount. `launch.rs`:
   opening a file in another application.
 - `extract.rs`: extraction and its progress rows. `dialogs.rs`: the dialogs that ask or warn.

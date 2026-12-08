@@ -6,6 +6,7 @@ mod dialogs;
 mod drag;
 mod entry;
 mod extract;
+mod keys;
 mod launch;
 mod list;
 mod menu;
@@ -17,7 +18,7 @@ mod window;
 
 pub(crate) use {shared::Shared, window::Window};
 
-use menu::add_zoom_actions;
+use menu::{add_app_actions, add_zoom_actions};
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -32,13 +33,10 @@ fn printable(name: &str) -> String {
     name.replace(unsafe_char, "\u{fffd}")
 }
 
-/// Sets up the application once it starts: keys, the drag mount, the clipboard, style and the zoom actions. Returns why
+/// Sets up the application once it starts: keys, the drag mount, the clipboard, style and the application actions. Returns why
 /// dragging out is unavailable, if it is.
 pub(crate) fn startup(app: &adw::Application, shared: &Rc<Shared>) -> Option<String> {
-    app.set_accels_for_action("win.edit-location", &["<Control>l"]);
-    app.set_accels_for_action("win.back", &["<Alt>Left"]);
-    app.set_accels_for_action("win.forward", &["<Alt>Right"]);
-    app.set_accels_for_action("win.copy", &["<Control>c"]);
+    keys::set_accels(app);
     let error = shared.mount().err();
     let css = gtk::CssProvider::new();
     css.load_from_string(include_str!("../style.css"));
@@ -46,6 +44,7 @@ pub(crate) fn startup(app: &adw::Application, shared: &Rc<Shared>) -> Option<Str
     shared.watch_clipboard(&display.clipboard());
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     add_zoom_actions(app);
+    add_app_actions(app);
     error
 }
 

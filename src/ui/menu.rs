@@ -1,4 +1,4 @@
-//! The main menu and the zoom actions it holds.
+//! The main menu and the application actions it holds: zoom, hidden files and quit.
 
 use crate::APP_ID;
 use adw::prelude::*;
@@ -11,30 +11,37 @@ pub(super) const ZOOM_STANDARD: i32 = 1;
 /// The style class of the list at each zoom level (see style.css).
 pub(super) const ZOOM_CLASSES: [&str; 3] = ["compact", "standard", "large"];
 
-/// The main menu: the icon size buttons, as in the view menu of Nautilus.
+/// The main menu (see menu.ui): the icon size buttons, as in the view menu of Nautilus, hidden files and the shortcuts.
 pub(super) fn main_menu() -> gtk::PopoverMenu {
-    let section = gio::Menu::new();
-    for name in ["zoom-out", "zoom-in"] {
-        let item = gio::MenuItem::new(None, None);
-        item.set_attribute_value("custom", Some(&name.to_variant()));
-        section.append_item(&item);
+    gtk::Builder::from_string(include_str!("menu.ui")).object("menu").expect("menu.ui has the menu")
+}
+
+/// An application action holding the setting `key`. Uninstalled, as in the development shell, there is no schema: the
+/// value then lasts until the exit.
+fn setting_action(app: &adw::Application, key: &str, default: glib::Variant) {
+    let schema = gio::SettingsSchemaSource::default().and_then(|s| s.lookup(APP_ID, true));
+    if schema.is_some_and(|s| s.has_key(key)) {
+        app.add_action(&gio::Settings::new(APP_ID).create_action(key));
+    } else {
+        app.add_action(&gio::SimpleAction::new_stateful(key, None, &default));
     }
-    let item = gio::MenuItem::new_section(Some("Icon Size"), &section);
-    item.set_attribute_value("display-hint", Some(&"inline-buttons".to_variant()));
-    let menu = gio::Menu::new();
-    menu.append_item(&item);
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
-    popover.add_css_class("main-menu");
-    for (name, tooltip) in [("zoom-out", "Zoom Out"), ("zoom-in", "Zoom In")] {
-        let button = gtk::Button::builder()
-            .icon_name(format!("{name}-symbolic"))
-            .action_name(format!("app.{name}"))
-            .tooltip_text(tooltip)
-            .css_classes(["flat"])
-            .build();
-        popover.add_child(&button, name);
-    }
-    popover
+}
+
+/// Whether hidden files are shown (see `keys::is_hidden`). Remembered, as in Nautilus.
+pub(super) const SHOW_HIDDEN: &str = "show-hidden";
+
+pub(super) fn show_hidden(app: &adw::Application) -> bool {
+    app.action_state(SHOW_HIDDEN).and_then(|s| s.get()).unwrap_or(false)
+}
+
+/// The application actions of the main menu and the keys: show hidden files and quit.
+pub(super) fn add_app_actions(app: &adw::Application) {
+    setting_action(app, SHOW_HIDDEN, false.to_variant());
+    // Closing each window first lets it serve drops for a while (see `Shared::linger`).
+    let quit = gio::ActionEntry::builder("quit")
+        .activate(|app: &adw::Application, _, _| app.windows().iter().for_each(|w| w.close()))
+        .build();
+    app.add_action_entries([quit]);
 }
 
 /// The zoom level of the list, an index into `ZOOM_CLASSES`.
@@ -43,22 +50,12 @@ pub(super) fn zoom_level(app: &adw::Application) -> usize {
     level.clamp(0, ZOOM_CLASSES.len() as i32 - 1) as usize
 }
 
-/// The zoom level and the actions that change it, with the keys of Nautilus.
+/// The zoom level and the actions that change it (their keys are in `keys::KEYS`).
 pub(super) fn add_zoom_actions(app: &adw::Application) {
-    // Uninstalled, as in the development shell, there is no schema: the level then lasts until the exit.
-    let schema = gio::SettingsSchemaSource::default().and_then(|s| s.lookup(APP_ID, true));
-    if schema.is_some() {
-        app.add_action(&gio::Settings::new(APP_ID).create_action(ZOOM_LEVEL));
-    } else {
-        app.add_action(&gio::SimpleAction::new_stateful(ZOOM_LEVEL, None, &ZOOM_STANDARD.to_variant()));
-    }
+    setting_action(app, ZOOM_LEVEL, ZOOM_STANDARD.to_variant());
     let last = ZOOM_CLASSES.len() as i32 - 1;
     let mut steps = Vec::new();
-    for (name, keys, step) in [
-        ("zoom-in", &["<Control>equal", "<Control>plus", "<Control>KP_Add", "ZoomIn"][..], Some(1)),
-        ("zoom-out", &["<Control>minus", "<Control>KP_Subtract", "ZoomOut"][..], Some(-1)),
-        ("zoom-standard", &["<Control>0", "<Control>KP_0"][..], None),
-    ] {
+    for (name, step) in [("zoom-in", Some(1)), ("zoom-out", Some(-1)), ("zoom-standard", None)] {
         let action = gio::SimpleAction::new(name, None);
         action.connect_activate(glib::clone!(
             #[weak]
@@ -69,7 +66,6 @@ pub(super) fn add_zoom_actions(app: &adw::Application) {
             }
         ));
         app.add_action(&action);
-        app.set_accels_for_action(&format!("app.{name}"), keys);
         steps.push((action, step));
     }
     // As in Nautilus, the buttons are off at the ends.

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The main menu, as the view menu and the main menu of Nautilus. -->
+<interface>
+  <menu id="model">
+    <section>
+      <attribute name="label">Icon Size</attribute>
+      <attribute name="display-hint">inline-buttons</attribute>
+      <item>
+        <attribute name="custom">zoom-out</attribute>
+      </item>
+      <item>
+        <attribute name="custom">zoom-in</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
+        <attribute name="label">Show _Hidden Files</attribute>
+        <attribute name="action">app.show-hidden</attribute>
+      </item>
+    </section>
+    <section>
+      <item>
+        <attribute name="label">_Keyboard Shortcuts</attribute>
+        <attribute name="action">win.shortcuts</attribute>
+      </item>
+    </section>
+  </menu>
+  <object class="GtkPopoverMenu" id="menu">
+    <property name="menu-model">model</property>
+    <style>
+      <class name="main-menu"/>
+    </style>
+    <child type="zoom-out">
+      <object class="GtkButton">
+        <property name="icon-name">zoom-out-symbolic</property>
+        <property name="action-name">app.zoom-out</property>
+        <property name="tooltip-text">Zoom Out</property>
+        <style>
+          <class name="flat"/>
+        </style>
+      </object>
+    </child>
+    <child type="zoom-in">
+      <object class="GtkButton">
+        <property name="icon-name">zoom-in-symbolic</property>
+        <property name="action-name">app.zoom-in</property>
+        <property name="tooltip-text">Zoom In</property>
+        <style>
+          <class name="flat"/>
+        </style>
+      </object>
+    </child>
+  </object>
+</interface>

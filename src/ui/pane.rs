@@ -20,6 +20,8 @@ pub(crate) struct Pane {
     /// How much of the archive is read while it is opened.
     pub(super) loading: gtk::ProgressBar,
     pub(super) items: gio::ListStore,
+    /// Hides hidden files unless they are shown.
+    pub(super) filter: gtk::CustomFilter,
     pub(super) selection: gtk::MultiSelection,
     pub(super) view: gtk::ColumnView,
     /// The progress rows of its extractions.
@@ -37,7 +39,7 @@ pub(crate) struct Pane {
 impl Pane {
     /// The pane in `window`. Its widgets are `toasts` and `jobs`.
     pub(super) fn new(shared: &Rc<Shared>, window: &adw::ApplicationWindow) -> Rc<Self> {
-        let (items, selection, view) = list();
+        let (items, filter, selection, view) = list(&shared.app);
         let stack = gtk::Stack::new();
         stack.add_named(
             &adw::StatusPage::builder()
@@ -69,6 +71,7 @@ impl Pane {
             stack,
             loading: progress,
             items,
+            filter,
             selection,
             view,
             jobs,

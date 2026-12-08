@@ -1,6 +1,6 @@
 //! The window: its header bar, its pane and the actions of its buttons.
 
-use super::{menu::main_menu, pane::Pane, path_bar::path_bar, shared::Shared};
+use super::{keys::shortcuts_dialog, menu::main_menu, pane::Pane, path_bar::path_bar, shared::Shared};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::{
@@ -16,8 +16,8 @@ pub(crate) struct Window {
     /// The buttons of the path bar.
     pub(super) path: gtk::Box,
     pub(super) entry: gtk::Entry,
-    pub(super) up: gtk::Button,
     pub(super) extract: gtk::Button,
+    pub(super) menu: gtk::MenuButton,
     pub(super) pane: Rc<Pane>,
 }
 
@@ -32,7 +32,7 @@ impl Window {
             button("go-up-symbolic", "Parent Folder"),
             gtk::Button::builder().label("Extract…").css_classes(["suggested-action"]).sensitive(false).build(),
         );
-        up.set_sensitive(false);
+        up.set_action_name(Some("win.up"));
         // Not expanding, as in Nautilus: the entry's maximum width then caps the path bar too, and wider windows centre
         // it with growing margins.
         let title = gtk::Stack::builder()
@@ -59,13 +59,12 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&open);
         header.pack_start(&up);
-        header.pack_end(
-            &gtk::MenuButton::builder()
-                .icon_name("open-menu-symbolic")
-                .tooltip_text("Main Menu")
-                .popover(&main_menu())
-                .build(),
-        );
+        let menu = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
+            .popover(&main_menu())
+            .build();
+        header.pack_end(&menu);
         header.pack_end(&extract);
         let window = adw::ApplicationWindow::builder()
             .application(&shared.app)
@@ -79,23 +78,16 @@ impl Window {
         content.add_bottom_bar(&pane.jobs);
         window.set_content(Some(&content));
 
-        let this = Rc::new(Self { window, header: title, path, entry, up, extract, pane });
+        let this = Rc::new(Self { window, header: title, path, entry, extract, menu, pane });
+        this.add_actions();
         let w = Rc::downgrade(&this);
         *this.pane.shown.borrow_mut() = Box::new(move |pane| {
             let Some(w) = w.upgrade() else { return };
             w.extract.set_sensitive(true);
-            w.up.set_sensitive(!pane.dir.borrow().as_os_str().is_empty());
+            w.enable("up", !pane.dir.borrow().as_os_str().is_empty());
             w.show_path();
         });
         this.connect_path(&cancel);
-        this.up.connect_clicked(glib::clone!(
-            #[weak(rename_to = p)]
-            this.pane,
-            move |_| {
-                let parent = p.dir.borrow().parent().map(Path::to_path_buf);
-                p.show(parent.unwrap_or_default());
-            }
-        ));
         // The mouse's back and forward buttons, anywhere in the window, as in Nautilus.
         let click = gtk::GestureClick::builder().button(0).propagation_phase(gtk::PropagationPhase::Capture).build();
         click.connect_pressed(glib::clone!(
@@ -108,15 +100,6 @@ impl Window {
             }
         ));
         this.window.add_controller(click);
-        for (name, back) in [("back", true), ("forward", false)] {
-            let action = gio::SimpleAction::new(name, None);
-            action.connect_activate(glib::clone!(
-                #[weak(rename_to = p)]
-                this.pane,
-                move |_, _| p.step(back)
-            ));
-            this.window.add_action(&action);
-        }
         open.connect_clicked(glib::clone!(
             #[weak(rename_to = p)]
             this.pane,
@@ -157,6 +140,43 @@ impl Window {
             w.pane.items.remove_all();
         });
         this
+    }
+
+    /// The window actions of the buttons and the keys (see `keys::KEYS`).
+    fn add_actions(self: &Rc<Self>) {
+        let entry = |name: &str, run: fn(&Rc<Self>)| {
+            let w = Rc::downgrade(self);
+            gio::ActionEntry::builder(name)
+                .activate(move |_: &adw::ApplicationWindow, _, _| {
+                    if let Some(w) = w.upgrade() {
+                        run(&w);
+                    }
+                })
+                .build()
+        };
+        self.window.add_action_entries([
+            entry("back", |w| w.pane.step(true)),
+            entry("forward", |w| w.pane.step(false)),
+            entry("up", |w| {
+                let parent = w.pane.dir.borrow().parent().map(Path::to_path_buf);
+                // Not past the top of the archive.
+                if let Some(parent) = parent {
+                    w.pane.show(parent);
+                }
+            }),
+            entry("open", |w| w.pane.open_selection()),
+            entry("invert-selection", |w| w.pane.invert_selection()),
+            entry("main-menu", |w| w.menu.popup()),
+            entry("shortcuts", |w| shortcuts_dialog().present(Some(&w.window))),
+            entry("close", |w| w.window.close()),
+        ]);
+        self.enable("up", false);
+    }
+
+    fn enable(&self, action: &str, enabled: bool) {
+        if let Some(a) = self.window.lookup_action(action).and_downcast::<gio::SimpleAction>() {
+            a.set_enabled(enabled);
+        }
     }
 
     pub(crate) fn toast(&self, text: &str) {

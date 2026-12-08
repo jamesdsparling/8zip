@@ -7,5 +7,10 @@
       <summary>Size of the rows and icons in the list</summary>
       <description>0 is small, 1 standard and 2 large, as the list view of Nautilus.</description>
     </key>
+    <key name="show-hidden" type="b">
+      <default>false</default>
+      <summary>Show hidden files</summary>
+      <description>Whether the list shows items whose names start with a dot or end with a tilde, as Nautilus hides them.</description>
+    </key>
   </schema>
 </schemalist>
