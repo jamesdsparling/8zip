@@ -39,6 +39,7 @@ pub(super) const KEYS: &[Key] = &[
     key("View", "Zoom In", "app.zoom-in", &["<Control>equal", "<Control>plus", "<Control>KP_Add", "ZoomIn"]),
     key("View", "Zoom Out", "app.zoom-out", &["<Control>minus", "<Control>KP_Subtract", "ZoomOut"]),
     key("View", "Reset Zoom", "app.zoom-standard", &["<Control>0", "<Control>KP_0"]),
+    key("View", "Reload", "win.reload", &["F5", "<Control>r"]),
     key("View", "Show/Hide Hidden Files", "app.show-hidden", &["<Control>h"]),
     list_key("Select", "Select All", "win.select-all", &["<Control>a"]),
     list_key("Select", "Invert Selection", "win.invert-selection", &["<Shift><Control>i"]),

@@ -74,6 +74,22 @@ impl Pane {
     /// Opens an archive at the path `inside` it. With `extract_here`, also extracts it next to itself and then closes the
     /// window; with `Some(true)`, each top-level item by itself.
     pub(crate) fn open(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: Option<bool>) {
+        self.load(file, inside, extract_here, None);
+    }
+
+    /// Lists the archive shown again, as F5 reloads a folder in Nautilus: the folder stays, or the nearest one above it
+    /// that is still there, with its selection and, if it stayed, its scroll position. The history stays too.
+    pub(super) fn reload(self: &Rc<Self>) {
+        if self.stack.visible_child_name().as_deref() != Some("list") {
+            return;
+        }
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let visit = self.visit();
+        self.load(gio::File::for_path(&archive.path), visit.dir.clone(), None, Some(visit));
+    }
+
+    /// `open`, or with `reload`, `reload` from the folder left.
+    fn load(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: Option<bool>, reload: Option<Visit>) {
         let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -117,6 +133,10 @@ impl Pane {
                 }
             };
             progress.remove();
+            let mut inside = inside;
+            if let (Ok(a), Some(_)) = (&opened, &reload) {
+                inside = inside.ancestors().find(|p| exists(a, p)).unwrap_or(Path::new("")).to_path_buf();
+            }
             let opened = opened.and_then(|a| {
                 let missing = || Some(format!("Not found: {}", path.join(&inside).display()));
                 if exists(&a, &inside) { Ok(a) } else { Err(missing()) }
@@ -125,6 +145,11 @@ impl Pane {
                 Ok(archive) => {
                     let archive = Rc::new(archive);
                     *this.archive.borrow_mut() = Some(archive.clone());
+                    if let Some(visit) = reload {
+                        let scroll = (inside == visit.dir).then_some(visit.scroll);
+                        this.fill(inside);
+                        return this.restore(visit.selected, scroll);
+                    }
                     // A folder of the archive shown before is none of this one's.
                     this.dir.take();
                     this.reveal(&inside);
