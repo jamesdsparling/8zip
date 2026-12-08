@@ -4,7 +4,7 @@ use super::{list::item_of, pane::Pane};
 use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Job, WRONG_PASSWORD},
-    lazyfs::{Item, Kind},
+    lazyfs::Kind,
 };
 use gtk::{gio, glib};
 use std::{
@@ -16,12 +16,8 @@ use std::{
     time::Duration,
 };
 
-fn item_at(archive: &Archive, path: &Path) -> Option<Item> {
-    archive.children(path.parent()?).into_iter().find(|i| i.path == path)
-}
-
 fn exists(archive: &Archive, path: &Path) -> bool {
-    path.as_os_str().is_empty() || item_at(archive, path).is_some()
+    path.as_os_str().is_empty() || archive.item(path).is_some()
 }
 
 impl Pane {
@@ -60,8 +56,7 @@ impl Pane {
     /// Shows the folder at `path` in the archive. A file is selected in its folder instead.
     pub(super) fn reveal(self: &Rc<Self>, path: &Path) {
         let Some(archive) = self.archive.borrow().clone() else { return };
-        let Some(parent) = path.parent().filter(|_| item_at(&archive, path).is_some_and(|i| i.kind != Kind::Dir))
-        else {
+        let Some(parent) = path.parent().filter(|_| archive.item(path).is_some_and(|i| i.kind != Kind::Dir)) else {
             return self.show(path.into());
         };
         self.show(parent.into());
@@ -167,9 +162,11 @@ impl Pane {
                         let scroll = (inside == visit.dir).then_some(visit.scroll);
                         // The history keeps only the folders still in the archive, and none twice in a row; after
                         // falling back to a folder above, it must not lead to the folder shown either.
+                        let empty = this.back.borrow().is_empty() && this.forward.borrow().is_empty();
+                        let present = if empty { HashSet::new() } else { archive.paths() };
                         for history in [&this.back, &this.forward] {
                             let mut history = history.borrow_mut();
-                            history.retain(|v| exists(&archive, &v.dir));
+                            history.retain(|v| v.dir.as_os_str().is_empty() || present.contains(v.dir.as_path()));
                             history.dedup_by(|a, b| a.dir == b.dir);
                             while history.last().is_some_and(|v| v.dir == inside) {
                                 history.pop();

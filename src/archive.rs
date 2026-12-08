@@ -207,25 +207,52 @@ impl Archive {
 
     /// Direct children of `dir`, including directories the archive only implies. Directories first.
     pub fn children(&self, dir: &Path) -> Vec<Item> {
-        let mut found = std::collections::BTreeMap::<PathBuf, Item>::new();
+        // By name: the last entry that is the child, and the first one below it. Paths are only made for the children.
+        let mut found = std::collections::BTreeMap::<&OsStr, (Option<&Item>, Option<&Item>)>::new();
         for e in &self.entries {
-            let Some(first) = e.item.path.strip_prefix(dir).ok().and_then(|p| p.components().next()) else { continue };
-            let path = dir.join(first);
-            if path == e.item.path {
-                found.insert(path, e.item.clone());
+            let Ok(rest) = e.item.path.strip_prefix(dir) else { continue };
+            let mut parts = rest.components();
+            let Some(first) = parts.next() else { continue };
+            let (own, below) = found.entry(first.as_os_str()).or_default();
+            if parts.next().is_none() {
+                *own = Some(&e.item);
             } else {
-                found.entry(path.clone()).or_insert(Item {
-                    path,
-                    kind: Kind::Dir,
-                    size: None,
-                    executable: false,
-                    ..e.item
-                });
+                below.get_or_insert(&e.item);
             }
         }
-        let mut items: Vec<Item> = found.into_values().collect();
-        items.sort_by_key(|i| (i.kind != Kind::Dir, i.path.to_string_lossy().to_lowercase()));
+        let mut items: Vec<Item> =
+            found.into_iter().filter_map(|(name, (own, below))| implied(own, below, || dir.join(name))).collect();
+        items.sort_by_cached_key(|i| (i.kind != Kind::Dir, i.path.to_string_lossy().to_lowercase()));
         items
+    }
+
+    /// The item at `path` that `children` of its folder lists, or `None`; the whole archive is no item.
+    pub fn item(&self, path: &Path) -> Option<Item> {
+        path.parent()?;
+        let (mut own, mut below) = (None, None);
+        for e in &self.entries {
+            if e.item.path == path {
+                own = Some(&e.item);
+            } else if below.is_none() && e.item.path.starts_with(path) {
+                below = Some(&e.item);
+            }
+        }
+        implied(own, below, || path.to_path_buf())
+    }
+
+    /// The paths of all entries and of all folders they are in.
+    pub fn paths(&self) -> HashSet<&Path> {
+        self.entries.iter().flat_map(|e| e.item.path.ancestors()).collect()
+    }
+}
+
+/// The item for a path from `own`, the last entry that has it, or else from `below`, the first entry below it, as a
+/// folder the archive only implies at `path`.
+fn implied(own: Option<&Item>, below: Option<&Item>, path: impl FnOnce() -> PathBuf) -> Option<Item> {
+    match (own, below) {
+        (Some(own), _) => Some(own.clone()),
+        (None, Some(below)) => Some(Item { path: path(), kind: Kind::Dir, size: None, executable: false, ..*below }),
+        (None, None) => None,
     }
 }
 
@@ -402,6 +429,65 @@ mod tests {
     use super::*;
     use crate::lazyfs::{Payload, remove_tree};
     use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    #[test]
+    fn children_item_and_paths() {
+        let entry = |path: &str, kind, size, secs| Entry {
+            name: path.into(),
+            encrypted: false,
+            links: Arc::default(),
+            rewritten: false,
+            folders: Arc::default(),
+            item: Item {
+                path: path.into(),
+                kind,
+                size,
+                mtime: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+                executable: false,
+            },
+            details: Details::default(),
+        };
+        let a = Archive {
+            path: "t.zip".into(),
+            entries: vec![
+                entry("b/x/y", Kind::File, Some(1), 1),
+                entry("b/w", Kind::File, Some(1), 2),
+                entry("f", Kind::File, Some(1), 3),
+                entry("C", Kind::Dir, None, 4),
+                entry("d/z", Kind::File, Some(1), 5),
+                entry("d", Kind::Dir, None, 6),
+                entry("f", Kind::File, Some(2), 7),
+                entry("c/v", Kind::File, Some(1), 8),
+            ],
+            password: RefCell::default(),
+        };
+        let top = a.children(Path::new(""));
+        let at = |p: &str, kind, size, secs| (PathBuf::from(p), kind, size, secs);
+        let seen = |i: &Item| {
+            (i.path.clone(), i.kind.clone(), i.size, i.mtime.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs())
+        };
+        // Implied folders take the time of the first entry below them; the last entry of a name wins.
+        let expected = [
+            at("b", Kind::Dir, None, 1),
+            at("C", Kind::Dir, None, 4),
+            at("c", Kind::Dir, None, 8),
+            at("d", Kind::Dir, None, 6),
+            at("f", Kind::File, Some(2), 7),
+        ];
+        assert_eq!(top.iter().map(seen).collect::<Vec<_>>(), expected);
+        for item in top.iter().chain(&a.children(Path::new("b"))) {
+            assert_eq!(a.item(&item.path).as_ref().map(seen), Some(seen(item)));
+        }
+        assert_eq!(
+            a.children(Path::new("b")).iter().map(seen).collect::<Vec<_>>(),
+            [at("b/x", Kind::Dir, None, 1), at("b/w", Kind::File, Some(1), 2)]
+        );
+        assert!(["", "e", "b/x/y/z", "b/x/z"].iter().all(|p| a.item(Path::new(p)).is_none()));
+        let mut paths: Vec<&Path> = a.paths().into_iter().collect();
+        paths.sort();
+        let expected = ["", "C", "b", "b/w", "b/x", "b/x/y", "c", "c/v", "d", "d/z", "f"];
+        assert_eq!(paths, expected.map(Path::new));
+    }
 
     #[test]
     fn list_and_extract_selection() {
