@@ -1,0 +1,368 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The properties dialog, laid out as the properties of Nautilus: a large icon with the name, type and size, then groups of
+     property rows, and the permissions on a page of their own. Rows without a value stay hidden. -->
+<interface>
+  <object class="AdwDialog" id="dialog">
+    <property name="title">Properties</property>
+    <property name="content-width">480</property>
+    <property name="child">
+      <object class="AdwNavigationView" id="pages">
+        <child>
+          <object class="AdwNavigationPage">
+            <property name="title">Properties</property>
+            <property name="tag">main</property>
+            <property name="child">
+              <object class="AdwToolbarView">
+                <child type="top">
+                  <object class="AdwHeaderBar">
+                    <property name="show-title">false</property>
+                  </object>
+                </child>
+                <property name="content">
+                  <object class="AdwPreferencesPage">
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <child>
+                          <object class="GtkBox">
+                            <property name="orientation">vertical</property>
+                            <property name="spacing">12</property>
+                            <child>
+                              <object class="GtkImage" id="icon">
+                                <property name="pixel-size">96</property>
+                                <property name="halign">center</property>
+                                <style>
+                                  <class name="icon-dropshadow"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="GtkBox">
+                                <property name="orientation">vertical</property>
+                                <property name="spacing">6</property>
+                                <child>
+                                  <object class="GtkLabel" id="name">
+                                    <property name="selectable">true</property>
+                                    <property name="ellipsize">end</property>
+                                    <property name="max-width-chars">24</property>
+                                    <property name="wrap">true</property>
+                                    <property name="wrap-mode">word-char</property>
+                                    <property name="lines">3</property>
+                                    <property name="justify">center</property>
+                                    <style>
+                                      <class name="title-3"/>
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="type">
+                                    <property name="visible">false</property>
+                                    <property name="selectable">true</property>
+                                    <property name="ellipsize">end</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="size">
+                                    <property name="visible">false</property>
+                                    <property name="selectable">true</property>
+                                    <property name="ellipsize">end</property>
+                                    <style>
+                                      <class name="caption"/>
+                                    </style>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="contents">
+                                    <property name="visible">false</property>
+                                    <property name="selectable">true</property>
+                                    <property name="wrap">true</property>
+                                    <property name="wrap-mode">word-char</property>
+                                    <property name="justify">center</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup" id="archive_group">
+                        <property name="visible">false</property>
+                        <child>
+                          <object class="AdwActionRow" id="format">
+                            <property name="title">Format</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="method">
+                            <property name="title">Compression Method</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="solid">
+                            <property name="title">Solid</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="encrypted">
+                            <property name="title">Encrypted</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="unpacked">
+                            <property name="title">Unpacked Size</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                              <class name="numeric"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="packed">
+                            <property name="title">Packed Size</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                              <class name="numeric"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="ratio">
+                            <property name="title">Compression Ratio</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                              <class name="numeric"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="crc">
+                            <property name="title">CRC</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                              <class name="numeric"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup" id="locations_group">
+                        <property name="visible">false</property>
+                        <child>
+                          <object class="AdwActionRow" id="link_target">
+                            <property name="title">Link Target</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="parent_folder">
+                            <property name="title">Parent Folder</property>
+                            <property name="visible">false</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup" id="times_group">
+                        <property name="visible">false</property>
+                        <child>
+                          <object class="AdwActionRow" id="modified">
+                            <property name="title">Modified</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="subtitle-lines">1</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                              <class name="numeric"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup" id="permissions_group">
+                        <property name="visible">false</property>
+                        <child>
+                          <object class="AdwActionRow" id="permissions_row">
+                            <property name="title">_Permissions</property>
+                            <property name="use-underline">true</property>
+                            <property name="activatable">true</property>
+                            <property name="action-name">navigation.push</property>
+                            <property name="action-target">'permissions'</property>
+                            <child type="suffix">
+                              <object class="GtkLabel" id="permissions">
+                                <property name="ellipsize">end</property>
+                                <style>
+                                  <class name="dimmed"/>
+                                </style>
+                              </object>
+                            </child>
+                            <child type="suffix">
+                              <object class="GtkImage">
+                                <property name="icon-name">go-next-symbolic</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwSwitchRow" id="executable">
+                            <property name="title">Executable as Program</property>
+                            <property name="visible">false</property>
+                            <!-- The archive can't be changed. -->
+                            <property name="sensitive">false</property>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </property>
+          </object>
+        </child>
+        <child>
+          <object class="AdwNavigationPage">
+            <property name="title">Permissions</property>
+            <property name="tag">permissions</property>
+            <property name="child">
+              <object class="AdwToolbarView">
+                <child type="top">
+                  <object class="AdwHeaderBar"/>
+                </child>
+                <property name="content">
+                  <object class="AdwPreferencesPage">
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <child>
+                          <object class="AdwActionRow" id="owner">
+                            <property name="title">Owner</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="owner_access">
+                            <property name="title">Access</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <child>
+                          <object class="AdwActionRow" id="group">
+                            <property name="title">Group</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwActionRow" id="group_access">
+                            <property name="title">Access</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <property name="title">Other Users</property>
+                        <child>
+                          <object class="AdwActionRow" id="others_access">
+                            <property name="title">Access</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="AdwPreferencesGroup">
+                        <child>
+                          <object class="AdwActionRow" id="mode">
+                            <property name="title">Mode</property>
+                            <property name="subtitle-selectable">true</property>
+                            <property name="use-markup">false</property>
+                            <style>
+                              <class name="property"/>
+                              <class name="numeric"/>
+                            </style>
+                          </object>
+                        </child>
+                      </object>
+                    </child>
+                  </object>
+                </property>
+              </object>
+            </property>
+          </object>
+        </child>
+      </object>
+    </property>
+  </object>
+</interface>

@@ -13,6 +13,7 @@ mod menu;
 mod navigate;
 mod pane;
 mod path_bar;
+mod properties;
 mod shared;
 mod window;
 

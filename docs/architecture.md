@@ -96,4 +96,8 @@ a feature touches few files:
 - `drag.rs`: drag-out, copying to the clipboard, and serving dropped or pasted files from the mount. `launch.rs`:
   opening a file in another application.
 - `extract.rs`: extraction and its progress rows. `dialogs.rs`: the dialogs that ask or warn.
+- `properties.rs` and `properties.ui`: the properties dialog (Ctrl+I), laid out as that of Nautilus, of the selected
+  items or of the archive. The per-entry fields (packed size, method, CRC, permissions, owner, link target) are
+  `Details` in `src/archive.rs`, filled by each listing; what only the archive file states (format, solid, methods)
+  is read when the dialog opens, with `7zz l -x!*`, which lists no entries.
 - `shared.rs`: the state all windows share, such as the mount and the copied files.

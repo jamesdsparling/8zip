@@ -165,6 +165,7 @@ impl Window {
                 }
             }),
             entry("open", |w| w.pane.open_selection()),
+            entry("properties", |w| w.pane.show_properties()),
             entry("invert-selection", |w| w.pane.invert_selection()),
             entry("main-menu", |w| w.menu.popup()),
             entry("shortcuts", |w| shortcuts_dialog().present(Some(&w.window))),

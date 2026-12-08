@@ -34,6 +34,7 @@ const fn list_key(
 pub(super) const KEYS: &[Key] = &[
     list_key("Actions", "Open", "win.open", &["Return"]),
     key("Actions", "Copy", "win.copy", &["<Control>c"]),
+    key("Actions", "Properties", "win.properties", &["<Control>i", "<Alt>Return"]),
     key("View", "Zoom In", "app.zoom-in", &["<Control>equal", "<Control>plus", "<Control>KP_Add", "ZoomIn"]),
     key("View", "Zoom Out", "app.zoom-out", &["<Control>minus", "<Control>KP_Subtract", "ZoomOut"]),
     key("View", "Reset Zoom", "app.zoom-standard", &["<Control>0", "<Control>KP_0"]),
