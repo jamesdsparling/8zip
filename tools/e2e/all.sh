@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drag a folder out of real archives into each file manager and compare the result; copy and paste one; then `extract.sh`, `keys.sh`, `context.sh`, `select.sh`, `browse.sh` and `sort.sh`.
+# Drag a folder out of real archives into each file manager and compare the result; copy and paste one; then `extract.sh`, `keys.sh`, `context.sh`, `select.sh`, `browse.sh`, `sort.sh` and `history.sh`.
 # Usage: tools/e2e/all.sh [out-dir]   (takes about a minute; screenshots and logs stay in out-dir)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -48,5 +48,7 @@ for fm in nautilus dolphin; do for a in t.7z t.tar.gz; do c "copy-$fm-$a" "$fm" 
   else echo "FAIL browse (see $out/browse.txt)"; false; fi; } & pids+=($!)
 { if tools/e2e/sort.sh "$out/sort" > "$out/sort.txt" 2>&1; then echo "PASS sort"
   else echo "FAIL sort (see $out/sort.txt)"; false; fi; } & pids+=($!)
+{ if tools/e2e/history.sh "$out/history" > "$out/history.txt" 2>&1; then echo "PASS history"
+  else echo "FAIL history (see $out/history.txt)"; false; fi; } & pids+=($!)
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 exit $fail
