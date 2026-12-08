@@ -99,21 +99,21 @@ impl Window {
             self.window.add_action(&action);
         };
         action("edit-location", |w| {
-            let path = w.location().unwrap_or_else(glib::home_dir);
+            let path = w.pane.location().unwrap_or_else(glib::home_dir);
             w.entry.set_text(&path.to_string_lossy());
             w.header.set_visible_child_name("entry");
             w.entry.grab_focus();
         });
         action("copy-location", |w| {
-            if let Some(path) = w.location() {
+            if let Some(path) = w.pane.location() {
                 w.window.clipboard().set_text(&path.to_string_lossy());
             }
         });
-        action("select-all", |w| _ = w.selection.select_all());
+        action("select-all", |w| _ = w.pane.selection.select_all());
         let w = Rc::downgrade(self);
         let update = move |entry: &gtk::Entry| {
             let Some(w) = w.upgrade() else { return };
-            let same = w.location().is_some_and(|p| p.to_string_lossy() == entry.text().as_str());
+            let same = w.pane.location().is_some_and(|p| p.to_string_lossy() == entry.text().as_str());
             let (icon, tooltip) =
                 if same { ("edit-clear-symbolic", "Clear Entry") } else { ("go-next-symbolic", "Go to Location") };
             entry.set_secondary_icon_name(Some(icon));
@@ -133,7 +133,7 @@ impl Window {
             let Some(w) = w.upgrade() else { return };
             let text = entry.text();
             w.close_entry();
-            let base = w.location().unwrap_or_else(glib::home_dir);
+            let base = w.pane.location().unwrap_or_else(glib::home_dir);
             // The text can differ from the path it shows, such as for a name that isn't UTF-8.
             let unchanged = base.to_string_lossy() == text.as_str();
             let text = text.trim();
@@ -145,7 +145,7 @@ impl Window {
                 _ => text.into(),
             };
             match gio::File::for_commandline_arg_and_cwd(&text, base).path() {
-                Some(path) => _ = glib::spawn_future_local(w.go(path)),
+                Some(path) => _ = glib::spawn_future_local(w.pane.clone().go(path)),
                 None => w.toast("Only local archives can be opened"),
             }
         });
@@ -168,13 +168,14 @@ impl Window {
     }
 
     pub(super) fn close_entry(&self) {
-        self.header.set_visible_child_name(if self.archive.borrow().is_some() { "path" } else { "title" });
-        self.view.grab_focus();
+        self.header.set_visible_child_name(if self.pane.archive.borrow().is_some() { "path" } else { "title" });
+        self.pane.view.grab_focus();
     }
 
     /// Fills the path bar. It starts at the archive: folders on disk above it are not shown.
-    pub(super) fn show_path(self: &Rc<Self>) {
-        let (Some(archive), Some(location)) = (self.archive.borrow().as_ref().map(|a| a.path.clone()), self.location())
+    pub(super) fn show_path(&self) {
+        let pane = &self.pane;
+        let (Some(archive), Some(location)) = (pane.archive.borrow().as_ref().map(|a| a.path.clone()), pane.location())
         else {
             return;
         };
@@ -190,10 +191,10 @@ impl Window {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             let (button, part) = path_button(&name, root, path == location);
             if path != location {
-                let (w, path) = (Rc::downgrade(self), path.to_path_buf());
+                let (p, path) = (Rc::downgrade(pane), path.to_path_buf());
                 button.connect_clicked(move |_| {
-                    if let Some(w) = w.upgrade() {
-                        glib::spawn_future_local(w.go(path.clone()));
+                    if let Some(p) = p.upgrade() {
+                        glib::spawn_future_local(p.go(path.clone()));
                     }
                 });
             }

@@ -1,6 +1,6 @@
 //! Opening archives and moving between their folders, with the history of the back and forward buttons.
 
-use super::{list::item_of, window::Window};
+use super::{list::item_of, pane::Pane};
 use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Job, WRONG_PASSWORD},
@@ -22,7 +22,7 @@ fn exists(archive: &Archive, path: &Path) -> bool {
     path.as_os_str().is_empty() || item_at(archive, path).is_some()
 }
 
-impl Window {
+impl Pane {
     /// The path of the archive followed by the folder shown in it.
     pub(super) fn location(&self) -> Option<PathBuf> {
         Some(self.archive.borrow().as_ref()?.path.components().chain(self.dir.borrow().components()).collect())
@@ -122,7 +122,6 @@ impl Window {
             });
             match opened {
                 Ok(archive) => {
-                    this.extract.set_sensitive(true);
                     let archive = Rc::new(archive);
                     *this.archive.borrow_mut() = Some(archive.clone());
                     this.reveal(&inside);

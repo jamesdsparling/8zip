@@ -1,12 +1,16 @@
-//! The GUI. Each module adds the methods of `Window` for one area (see docs/architecture.md).
+//! The GUI. `Window` holds the header bar and a `Pane`, which shows one archive; each module adds the methods of one
+//! of them for one area (see docs/architecture.md).
 
+mod cell;
 mod dialogs;
 mod drag;
+mod entry;
 mod extract;
 mod launch;
 mod list;
 mod menu;
 mod navigate;
+mod pane;
 mod path_bar;
 mod shared;
 mod window;

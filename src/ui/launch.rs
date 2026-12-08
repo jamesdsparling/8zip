@@ -1,6 +1,6 @@
 //! Opening a file of the archive in another application.
 
-use super::window::Window;
+use super::pane::Pane;
 use adw::prelude::*;
 use eightzip::lazyfs::Phase;
 use gtk::{gio, glib};
@@ -28,7 +28,7 @@ fn may_run(mime: &str) -> bool {
     is(&"application/x-executable") && !is(&"text/plain") || programs.iter().any(is)
 }
 
-impl Window {
+impl Pane {
     /// Opens a file with its default application. It is served read-only from the mount, so the application cannot
     /// save changes that would be lost.
     pub(super) async fn launch(self: Rc<Self>, path: PathBuf) {

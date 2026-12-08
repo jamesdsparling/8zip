@@ -1,6 +1,6 @@
 //! Dragging or copying files out of the list, and serving them from the mount once dropped or pasted.
 
-use super::{printable, shared::Copied, window::Window};
+use super::{cell::NameCell, pane::Pane, printable, shared::Copied};
 use adw::prelude::*;
 use eightzip::{
     archive::Archive,
@@ -103,7 +103,7 @@ mod offer {
     }
 }
 
-impl Window {
+impl Pane {
     /// Publishes the selection on the mount.
     fn offer(&self) -> Option<Published> {
         let archive = self.archive.borrow().clone()?;
@@ -201,18 +201,12 @@ impl Window {
 
     /// Drags out the selection from anywhere in a selected row, and from the icon and name (in the `main` column) of
     /// other rows. Drags from elsewhere select.
-    pub(super) fn add_drag(self: &Rc<Self>, widget: &gtk::Box, cell: &gtk::ListItem, main: bool) {
+    pub(super) fn add_drag(self: &Rc<Self>, widget: &NameCell, cell: &gtk::ListItem, main: bool) {
         let source = gtk::DragSource::builder().actions(gdk::DragAction::COPY).build();
         let (view, c) = (self.view.downgrade(), cell.downgrade());
         source.connect_begin(move |source, sequence| {
             let Some(view) = view.upgrade() else { return };
-            let on_name = || {
-                let (row, (x, _)) = (source.widget()?, source.point(sequence)?);
-                let (icon, name) = (row.first_child()?.compute_bounds(&row)?, row.last_child()?.compute_bounds(&row)?);
-                let area = icon.union(&name);
-                let margin = 6.0;
-                Some((area.x() - margin..area.x() + area.width() + margin).contains(&(x as f32)))
-            };
+            let on_name = || source.widget()?.downcast::<NameCell>().ok()?.on_name(source.point(sequence)?.0);
             if c.upgrade().is_some_and(|c| c.is_selected()) || (main && on_name().unwrap_or(false)) {
                 // GTK starts no drag just after the press, so a quick one would draw a selection rectangle instead.
                 view.set_enable_rubberband(false);

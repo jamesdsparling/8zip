@@ -1,8 +1,10 @@
 //! The list of the folder shown: its model, columns, cells, sorting, zoom and selection.
 
 use super::{
+    cell::NameCell,
+    entry::Entry,
     menu::{ZOOM_CLASSES, ZOOM_LEVEL, zoom_level},
-    window::Window,
+    pane::Pane,
 };
 use adw::prelude::*;
 use eightzip::lazyfs::{Item, Kind};
@@ -14,95 +16,62 @@ use std::{
     rc::Rc,
 };
 
-/// Sorts names as Nautilus does: by number where they have one, and those that start with `.` or `#` last.
-pub(super) type NameKey = (bool, glib::FilenameCollationKey);
-
-pub(super) fn name_key(name: &str) -> NameKey {
-    (name.starts_with(['.', '#']), name.into())
-}
-
-/// An item of the list.
-pub(super) struct Row {
-    item: Item,
-    name: NameKey,
-}
-
-impl Row {
-    pub(super) fn new(item: Item) -> Self {
-        let name = name_key(&item.path.file_name().unwrap_or_default().to_string_lossy());
-        Self { item, name }
-    }
-}
-
 pub(super) fn item_of(object: Option<glib::Object>) -> Option<Item> {
-    Some(object?.downcast::<glib::BoxedAnyObject>().ok()?.borrow::<Row>().item.clone())
+    Some(object?.downcast::<Entry>().ok()?.item().clone())
 }
 
-pub(super) fn sorter(compare: impl Fn(&Row, &Row) -> Ordering + 'static) -> gtk::CustomSorter {
-    gtk::CustomSorter::new(move |a, b| {
-        let row = |o: &glib::Object| o.downcast_ref::<glib::BoxedAnyObject>().unwrap().clone();
-        compare(&row(a).borrow(), &row(b).borrow()).into()
-    })
+fn sorter(compare: fn(&Entry, &Entry) -> Ordering) -> gtk::Sorter {
+    gtk::CustomSorter::new(move |a, b| compare(a.downcast_ref().unwrap(), b.downcast_ref().unwrap()).into()).upcast()
+}
+
+/// Sorts by a number property of `Entry`.
+fn by(property: &str) -> gtk::Sorter {
+    gtk::NumericSorter::new(Some(gtk::PropertyExpression::new(Entry::static_type(), gtk::Expression::NONE, property)))
+        .upcast()
 }
 
 /// The model of the list, sorted with folders first, its selection and the view.
 pub(super) fn list() -> (gio::ListStore, gtk::MultiSelection, gtk::ColumnView) {
-    let items = gio::ListStore::new::<glib::BoxedAnyObject>();
+    let items = gio::ListStore::new::<Entry>();
     let view = gtk::ColumnView::builder().enable_rubberband(true).build();
     // Folders stay first when the order of a column is reversed.
     let order = gtk::MultiSorter::new();
-    order.append(sorter(|a, b| (a.item.kind != Kind::Dir).cmp(&(b.item.kind != Kind::Dir))));
+    let folders = gtk::NumericSorter::new(Some(gtk::PropertyExpression::new(
+        Entry::static_type(),
+        gtk::Expression::NONE,
+        "is-dir",
+    )));
+    folders.set_sort_order(gtk::SortType::Descending);
+    order.append(folders);
     order.append(view.sorter().unwrap());
     let selection = gtk::MultiSelection::new(Some(gtk::SortListModel::new(Some(items.clone()), Some(order))));
     view.set_model(Some(&selection));
     (items, selection, view)
 }
 
-impl Window {
+impl Pane {
     /// Adds the columns, and follows the zoom level and the activation of rows.
     pub(super) fn connect_list(self: &Rc<Self>) {
         let view = self.view.clone();
-        self.column(
-            &view,
-            "Name",
-            true,
-            0.0,
-            |_, a, b| a.name.cmp(&b.name),
-            |_, i| i.path.file_name().unwrap_or_default().to_string_lossy().into(),
-        );
+        self.column("Name", true, 0.0, sorter(|a, b| a.name_key().cmp(b.name_key())), |e| e.name());
         view.sort_by_column(view.columns().item(0).and_downcast_ref(), gtk::SortType::Ascending);
-        self.column(
-            &view,
-            "Size",
-            false,
-            0.0,
-            |w, a, b| w.size(&a.item).cmp(&w.size(&b.item)),
-            |w, i| match (&i.kind, i.size) {
-                (Kind::File, Some(size)) => glib::format_size(size).into(),
-                (Kind::Dir, _) => match w.size(i) {
-                    1 => "1 item".into(),
-                    n => format!("{n} items"),
-                },
-                _ => String::new(),
+        self.column("Size", false, 0.0, by("size"), |e| match (&e.item().kind, e.item().size) {
+            (Kind::File, Some(size)) => glib::format_size(size).into(),
+            (Kind::Dir, _) => match e.size() {
+                1 => "1 item".into(),
+                n => format!("{n} items"),
             },
-        );
-        self.column(
-            &view,
-            "Modified",
-            false,
-            1.0,
-            |_, a, b| a.item.mtime.cmp(&b.item.mtime),
-            |_, i| {
-                let unix = i.mtime.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-                let Ok(time) = glib::DateTime::from_unix_local(unix) else { return String::new() };
-                let relative = glib::DateTime::now_local().ok().and_then(|now| relative_date(&time, &now));
-                relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
-            },
-        );
-        let (w, v) = (Rc::downgrade(self), view.downgrade());
-        let zoom = move || {
-            let (Some(w), Some(view)) = (w.upgrade(), v.upgrade()) else { return };
-            let level = zoom_level(&w.shared.app);
+            _ => String::new(),
+        });
+        self.column("Modified", false, 1.0, sorter(|a, b| a.item().mtime.cmp(&b.item().mtime)), |e| {
+            let Ok(time) = glib::DateTime::from_unix_local(e.mtime()) else { return String::new() };
+            let relative = glib::DateTime::now_local().ok().and_then(|now| relative_date(&time, &now));
+            relative.or_else(|| Some(time.format("%x %H:%M").ok()?.into())).unwrap_or_default()
+        });
+        let v = view.downgrade();
+        let zoom = move |app: &adw::Application| {
+            let Some(view) = v.upgrade() else { return };
+            let level = zoom_level(app);
             for (n, class) in ZOOM_CLASSES.iter().enumerate() {
                 if n == level {
                     view.add_css_class(class);
@@ -111,8 +80,8 @@ impl Window {
                 }
             }
         };
-        zoom();
-        self.shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |_, _, _| zoom());
+        zoom(&self.shared.app);
+        self.shared.app.connect_action_state_changed(Some(ZOOM_LEVEL), move |app, _, _| zoom(app));
         // GTK would keep the row at the top in view, wherever it moves to.
         let v = view.downgrade();
         view.sorter().unwrap().connect_changed(move |_, _| {
@@ -131,67 +100,35 @@ impl Window {
         });
     }
 
-    pub(super) fn column(
-        self: &Rc<Self>,
-        view: &gtk::ColumnView,
-        title: &str,
-        main: bool,
-        xalign: f32,
-        compare: fn(&Self, &Row, &Row) -> Ordering,
-        text: fn(&Self, &Item) -> String,
-    ) {
+    /// Adds a column showing `text` at `xalign`. The `main` one has the icons and expands.
+    fn column(self: &Rc<Self>, title: &str, main: bool, xalign: f32, sorter: gtk::Sorter, text: fn(&Entry) -> String) {
         let factory = gtk::SignalListItemFactory::new();
         let this = Rc::downgrade(self);
         factory.connect_setup(move |_, cell| {
             let Some(this) = this.upgrade() else { return };
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let label =
-                gtk::Label::builder().xalign(0.0).hexpand(!main).ellipsize(gtk::pango::EllipsizeMode::Middle).build();
-            if main {
-                row.append(&gtk::Image::new());
-            } else {
-                label.add_css_class("secondary");
-            }
-            row.append(&label);
+            let row = NameCell::new(main);
             this.add_drag(&row, cell, main);
             cell.set_child(Some(&row));
         });
-        let this = Rc::downgrade(self);
         factory.connect_bind(move |_, cell| {
-            let Some(this) = this.upgrade() else { return };
             let cell = cell.downcast_ref::<gtk::ListItem>().unwrap();
-            let (Some(item), Some(row)) = (item_of(cell.item()), cell.child()) else { return };
-            if let Some(image) = row.first_child().and_downcast::<gtk::Image>() {
-                let mime = if item.kind == Kind::Dir {
-                    "inode/directory".into()
-                } else {
-                    gio::content_type_guess(Some(&item.path), None::<&[u8]>).0
-                };
-                image.set_from_gicon(&gio::content_type_get_icon(&mime));
-            }
-            let label = row.last_child().and_downcast::<gtk::Label>().unwrap();
-            label.set_xalign(xalign);
-            label.set_label(&text(&this, &item));
+            let (Some(entry), Some(row)) =
+                (cell.item().and_downcast::<Entry>(), cell.child().and_downcast::<NameCell>())
+            else {
+                return;
+            };
+            row.bind(&entry, &text(&entry), xalign);
         });
-        let this = Rc::downgrade(self);
-        view.append_column(
+        self.view.append_column(
             &gtk::ColumnViewColumn::builder()
                 .title(title)
                 .factory(&factory)
-                .sorter(&sorter(move |a, b| this.upgrade().map_or(Ordering::Equal, |w| compare(&w, a, b))))
+                .sorter(&sorter)
                 .expand(main)
                 .resizable(true)
                 .build(),
         );
-    }
-
-    /// The size of a file, or how many items a folder in the list holds.
-    pub(super) fn size(&self, item: &Item) -> u64 {
-        match item.kind {
-            Kind::Dir => self.counts.borrow().get(&item.path).copied().unwrap_or(0),
-            _ => item.size.unwrap_or(0),
-        }
     }
 
     pub(super) fn selected_items(&self) -> impl Iterator<Item = Item> {
@@ -206,7 +143,6 @@ impl Window {
     /// Lists a folder of the archive.
     pub(super) fn fill(self: &Rc<Self>, dir: PathBuf) {
         let Some(archive) = self.archive.borrow().clone() else { return };
-        let rows: Vec<_> = archive.children(&dir).into_iter().map(|i| glib::BoxedAnyObject::new(Row::new(i))).collect();
         // Each item counts once, however many entries are below it.
         let mut found = BTreeSet::new();
         let mut counts = HashMap::new();
@@ -219,12 +155,12 @@ impl Window {
                 *counts.entry(dir.join(folder)).or_default() += 1;
             }
         }
-        *self.counts.borrow_mut() = counts;
+        let count = |i: &Item| counts.get(&i.path).copied().unwrap_or(0);
+        let rows: Vec<_> = archive.children(&dir).into_iter().map(|i| Entry::new(i.clone(), count(&i))).collect();
         self.items.splice(0, self.items.n_items(), &rows);
         self.selection.unselect_all();
-        self.up.set_sensitive(!dir.as_os_str().is_empty());
         *self.dir.borrow_mut() = dir;
-        self.show_path();
+        (self.shown.borrow())(self);
         self.stack.set_visible_child_name("list");
     }
 }
@@ -268,14 +204,5 @@ mod tests {
         ] {
             assert_eq!(relative_date(&date(time), &now).as_deref(), text, "{time}");
         }
-    }
-
-    #[test]
-    fn names_sort_as_in_nautilus() {
-        let sorted = ["file1", "file2", "file10", "file100", "zebra", ".file2", ".file10", "#1"];
-        let mut names = sorted;
-        names.sort();
-        names.sort_by_key(|n| name_key(n));
-        assert_eq!(names, sorted);
     }
 }

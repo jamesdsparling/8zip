@@ -61,7 +61,7 @@ impl Shared {
     }
 
     /// Releases the copied files once the clipboard holds something else. Files never pasted are removed at once,
-    /// others once the targets have stopped reading them (`Window::serve`).
+    /// others once the targets have stopped reading them (`Pane::serve`).
     pub(crate) fn watch_clipboard(self: &Rc<Self>, clipboard: &gdk::Clipboard) {
         let shared = Rc::downgrade(self);
         clipboard.connect_changed(move |clipboard| {

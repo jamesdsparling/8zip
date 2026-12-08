@@ -1,6 +1,6 @@
 //! Extracting to a folder on disk or to the mount, and the progress rows with the time left.
 
-use super::{printable, window::Window};
+use super::{pane::Pane, printable};
 use adw::prelude::*;
 use eightzip::{
     archive::{Archive, Entry, Job, WRONG_PASSWORD, is_tar},
@@ -23,7 +23,7 @@ fn folder_name(archive: &Path) -> String {
     if stem.is_empty() { "archive".into() } else { stem.into() }
 }
 
-impl Window {
+impl Pane {
     /// Extracts `paths` (everything when empty) into `parent`: a single item as it is, several in a new folder named
     /// after the archive, or with `each` every item by itself. Returns whether it succeeded.
     pub(super) async fn extract_to(&self, archive: &Archive, paths: &[PathBuf], parent: &Path, each: bool) -> bool {

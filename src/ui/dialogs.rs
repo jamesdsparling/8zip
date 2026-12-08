@@ -1,11 +1,11 @@
 //! The dialogs that ask or warn the user.
 
-use super::{printable, window::Window};
+use super::{pane::Pane, printable};
 use adw::prelude::*;
 use gtk::gio;
 use std::path::Path;
 
-impl Window {
+impl Pane {
     /// Asks whether to open the file at `path`, which `app` may run or install.
     pub(super) async fn confirm_run(&self, path: &Path, app: &gio::AppInfo) -> bool {
         if !self.window.is_visible() {
