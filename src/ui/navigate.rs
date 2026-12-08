@@ -9,6 +9,7 @@ use eightzip::{
 use gtk::{gio, glib};
 use std::{
     cell::Cell,
+    collections::HashSet,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -263,8 +264,9 @@ impl Pane {
             id.remove();
         }
         let set = gtk::Bitset::new_empty();
+        let wanted: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
         for n in 0..self.selection.n_items() {
-            if item_of(self.selection.item(n)).is_some_and(|i| paths.contains(&i.path)) {
+            if item_of(self.selection.item(n)).is_some_and(|i| wanted.contains(i.path.as_path())) {
                 set.add(n);
             }
         }
