@@ -1,10 +1,10 @@
 //! Archives other than tar, with `7zz`.
 use super::{
-    Archive, CANNOT_OPEN, Entry, Job, MAYBE_WRONG, WRONG_PASSWORD,
+    Archive, CANNOT_OPEN, Details, Entry, Job, MAYBE_WRONG, WRONG_PASSWORD,
     bsdtar::compression,
     clean, error_text, has_contents,
     job::{Log, wait},
-    selection, set_folders, time,
+    mode_bits, selection, set_folders, time,
 };
 use crate::lazyfs::{Item, Kind};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
@@ -209,10 +209,34 @@ pub(super) fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, 
                 links: Arc::default(),
                 rewritten: false,
                 folders: Arc::default(),
+                details: Details {
+                    packed: get("Packed Size").and_then(|s| s.parse().ok()),
+                    method: get("Method").filter(|m| !m.is_empty()).map(String::from),
+                    crc: get("CRC").filter(|c| !c.is_empty()).map(String::from),
+                    mode: mode_bits(mode),
+                    user: get("User").filter(|u| !u.is_empty()).map(String::from),
+                    group: get("Group").filter(|g| !g.is_empty()).map(String::from),
+                    target: get("Symbolic Link").filter(|t| !t.is_empty()).map(encode),
+                },
                 name,
             })
         })
         .collect();
+    // 7z lists the packed size of a solid block with its first file.
+    let blocks: Vec<Option<&str>> = text
+        .split("\n\n")
+        .filter(|b| b.split('\n').any(|l| l.starts_with("Path = ")))
+        .map(|b| b.split('\n').find_map(|l| l.strip_prefix("Block = ")).filter(|b| !b.is_empty()))
+        .collect();
+    if blocks.len() == entries.len() {
+        let mut files = HashMap::new();
+        blocks.iter().flatten().for_each(|b| *files.entry(*b).or_insert(0) += 1);
+        for (e, block) in entries.iter_mut().zip(&blocks) {
+            if block.is_some_and(|b| files[b] > 1) {
+                e.details.packed = None;
+            }
+        }
+    }
     set_folders(&mut entries, &[]);
     if !links.is_empty() {
         let mut stored = HashMap::new();
@@ -234,6 +258,27 @@ pub(super) fn list_7z(path: &mut PathBuf, password: &str) -> Result<Vec<Entry>, 
         entries.iter_mut().for_each(|e| (e.links, e.rewritten) = (links.clone(), rewritten));
     }
     Ok(entries)
+}
+
+/// The properties of the archive at `path` itself, such as `Type`, `Method` and `Solid`, as 7zz lists them before its
+/// entries. For an archive inside another, such as a split one, those of the inner one. Empty when it fails.
+pub(super) fn header(path: &Path, password: &str) -> HashMap<String, String> {
+    // Excluding every entry leaves only the archive's properties.
+    let mut cmd = Command::new("7zz");
+    let Ok(out) = output(cmd.args(["l", "-slt", "-sccUTF-8", "-x!*", "--"]).arg(path), password) else {
+        return HashMap::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut header = HashMap::new();
+    // The properties start after `--`, and those of the next archive inside after another `--`.
+    for line in text.lines().skip_while(|l| *l != "--").take_while(|l| *l != "----------") {
+        if let Some((key, value)) = line.split_once(" = ")
+            && key != "Path"
+        {
+            header.insert(key.to_string(), value.to_string());
+        }
+    }
+    header
 }
 
 /// The name 7zz gives a file whose name the archive doesn't store. Only its table shows it, in the last column.
@@ -479,6 +524,13 @@ impl Job {
             }
         }
         Ok(())
+    }
+
+    /// The target of the symlink `entry`, which 7z and zip archives store as its contents, unlike those `Details::target`
+    /// has. Blocks: in a solid block, 7zz decompresses everything before it. `cancel` stops it.
+    pub fn link_target(&self, archive: &Path, entry: &Entry, password: &str) -> Option<OsString> {
+        let size = usize::try_from(entry.item.size?).ok().filter(|s| *s > 0 && entry.item.kind == Kind::Symlink)?;
+        self.read_targets(archive, &[entry], size, password).map(OsString::from_vec)
     }
 
     /// The targets of `links` one after another, if they have `total` bytes as listed.

@@ -37,6 +37,71 @@ pub struct Entry {
     /// How many names the archive has below each folder: see `count_below`. Shared by its entries.
     pub folders: Arc<HashMap<Vec<u8>, usize>>,
     pub item: Item,
+    pub details: Details,
+}
+
+/// What the tool reports about an entry besides `Item`, for its properties. `None` where it doesn't.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    /// The compressed size. `None` also for a file in a solid block with others, as the block is compressed as a whole.
+    pub packed: Option<u64>,
+    /// The compression method, as the tool names it, such as `LZMA2:24` or `Deflate`.
+    pub method: Option<String>,
+    /// The CRC-32 the archive stores, in hexadecimal.
+    pub crc: Option<String>,
+    /// The permission bits, such as `0o644`.
+    pub mode: Option<u32>,
+    pub user: Option<String>,
+    pub group: Option<String>,
+    /// The target of a symlink, where the archive lists it.
+    pub target: Option<OsString>,
+}
+
+/// The permission bits of a mode written as `ls` does, such as `-rwxr-xr-x`.
+fn mode_bits(mode: &str) -> Option<u32> {
+    let bits = mode.as_bytes().get(1..10).filter(|_| mode.len() == 10)?;
+    let mut value = 0;
+    for (i, c) in bits.iter().enumerate() {
+        let on = match (i % 3, c) {
+            (_, b'-') | (2, b'S' | b'T') => false,
+            (0, b'r') | (1, b'w') | (2, b'x' | b's' | b't') => true,
+            _ => return None,
+        };
+        value |= u32::from(on) << (8 - i);
+    }
+    // setuid, setgid and sticky.
+    for (i, special) in [(2, 0o4000), (5, 0o2000), (8, 0o1000)] {
+        if b"sStT".contains(&bits[i]) {
+            value |= special;
+        }
+    }
+    Some(value)
+}
+
+/// What a selection holds, itself included.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Totals {
+    /// Files and links.
+    pub files: usize,
+    pub folders: usize,
+    /// The sum of the sizes the archive lists.
+    pub size: u64,
+    /// Whether the size of some file is not listed, so that `size` is too small.
+    pub size_unknown: bool,
+    /// The compressed size of all files, when it is listed for each of them.
+    pub packed: Option<u64>,
+}
+
+/// The properties of the archive itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Properties {
+    /// Such as `7z`, `ZIP` or `Tar`.
+    pub format: String,
+    /// The compression methods, such as `LZMA2:24`, or `gzip` for a compressed tar archive. `None` when not reported.
+    pub method: Option<String>,
+    /// `None` where the tool doesn't tell.
+    pub solid: Option<bool>,
+    pub encrypted: bool,
 }
 
 pub struct Archive {
@@ -82,6 +147,56 @@ impl Archive {
         self.entries.iter().filter(picked).cloned().collect()
     }
 
+    /// How many files and folders are `selection` or below it, and their sizes; the whole archive when it is empty.
+    /// Folders the archive only implies count too.
+    pub fn totals(&self, selection: &[PathBuf]) -> Totals {
+        let roots: HashSet<&Path> = selection.iter().map(PathBuf::as_path).collect();
+        let (mut files, mut folders) = (HashSet::new(), HashSet::new());
+        let mut totals = Totals { packed: Some(0), ..Totals::default() };
+        for e in &self.entries {
+            let path = e.item.path.as_path();
+            let Some(root) = path.ancestors().find(|p| roots.contains(p)).or(roots.is_empty().then_some(Path::new("")))
+            else {
+                continue;
+            };
+            folders.extend(path.ancestors().skip(1).take_while(|a| a.starts_with(root) && !a.as_os_str().is_empty()));
+            if e.item.kind == Kind::Dir {
+                folders.insert(path);
+                continue;
+            }
+            // An archive can hold a name more than once: the list shows it once.
+            if !files.insert(path) {
+                continue;
+            }
+            totals.size += e.item.size.unwrap_or(0);
+            // Tar archives list no size for links.
+            totals.size_unknown |= e.item.size.is_none() && e.item.kind == Kind::File;
+            if e.item.kind == Kind::File {
+                let packed = e.details.packed.or((e.item.size == Some(0)).then_some(0));
+                totals.packed = totals.packed.zip(packed).map(|(a, b)| a + b);
+            }
+        }
+        (totals.files, totals.folders) = (files.len(), folders.len());
+        totals
+    }
+
+    /// `read`, the properties `read_properties` found, with what the entries add: the methods of a zip archive, which
+    /// names one for each file, and whether any file is encrypted.
+    pub fn properties(&self, mut read: Properties) -> Properties {
+        if read.method.is_none() && !is_tar(&self.path) {
+            let mut methods: Vec<&str> = Vec::new();
+            for m in self.entries.iter().filter_map(|e| e.details.method.as_deref()) {
+                if !methods.contains(&m) {
+                    methods.push(m);
+                }
+            }
+            read.method = (!methods.is_empty()).then(|| methods.join(", "));
+        }
+        let encrypting = |m: &String| m.contains("AES") || m.contains("ZipCrypto");
+        read.encrypted |= self.entries.iter().any(|e| e.encrypted) || read.method.as_ref().is_some_and(encrypting);
+        read
+    }
+
     /// Direct children of `dir`, including directories the archive only implies. Directories first.
     pub fn children(&self, dir: &Path) -> Vec<Item> {
         let mut found = std::collections::BTreeMap::<PathBuf, Item>::new();
@@ -103,6 +218,45 @@ impl Archive {
         let mut items: Vec<Item> = found.into_values().collect();
         items.sort_by_key(|i| (i.kind != Kind::Dir, i.path.to_string_lossy().to_lowercase()));
         items
+    }
+}
+
+/// The format of the archive at `path` and how it is compressed, as far as the file itself states it: see
+/// `Archive::properties`. Runs a tool, so it blocks.
+pub fn read_properties(path: &Path, password: &str) -> Properties {
+    if is_tar(path) {
+        let method = bsdtar::compression(path).map(String::from).or_else(|| {
+            // A tar archive starts with a header; anything else is compressed some other way, which 7zz names, except
+            // for the two that bsdtar reads by itself.
+            if bsdtar::is_uncompressed_tar(path) {
+                return None;
+            }
+            let other = || bsdtar::other_compression(path).unwrap_or("Unknown").to_string();
+            Some(sevenzip::header(path, "").remove("Type").unwrap_or_else(other))
+        });
+        // Compressed as a whole.
+        let solid = method.is_some().then_some(true);
+        return Properties { format: "Tar".into(), method, solid, encrypted: false };
+    }
+    let mut header = sevenzip::header(path, password);
+    let format = header.remove("Type").unwrap_or_default();
+    let solid = match header.get("Solid").map(String::as_str) {
+        Some("+") => Some(true),
+        Some("-") => Some(false),
+        // Zip compresses each file by itself.
+        _ => (format == "zip").then_some(false),
+    };
+    let format = match format.as_str() {
+        "zip" => "ZIP".into(),
+        "Rar" | "Rar5" => "RAR".into(),
+        "" => "Unknown".into(),
+        _ => format,
+    };
+    Properties {
+        format,
+        method: header.remove("Method").filter(|m| !m.is_empty()),
+        solid,
+        encrypted: header.get("Encrypted").is_some_and(|e| e == "+"),
     }
 }
 
@@ -279,6 +433,79 @@ mod tests {
         assert!(!tmp.join("bad").exists());
         fs::write(tmp.join("bad.zip"), "not an archive").unwrap();
         assert!(Archive::open(&tmp.join("bad.zip"), "").is_err());
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(mode_bits("-rw-r--r--"), Some(0o644));
+        assert_eq!(mode_bits("drwxr-xr-x"), Some(0o755));
+        assert_eq!(mode_bits("-rwsr-sr-t"), Some(0o7755));
+        assert_eq!(mode_bits("-rwSr--r-T"), Some(0o5644));
+        assert_eq!(mode_bits(""), None);
+        assert_eq!(mode_bits("-rw-r--r-"), None);
+        assert_eq!(mode_bits("-rw-q--r--"), None);
+    }
+
+    #[test]
+    fn details_totals_and_properties() {
+        let tmp = std::env::temp_dir().join(format!("8zip-details-{}", std::process::id()));
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("d/e")).unwrap();
+        fs::write(src.join("a.txt"), "hello\n").unwrap();
+        fs::write(src.join("d/b.txt"), "b".repeat(10000)).unwrap();
+        fs::write(src.join("d/e/c.txt"), "c").unwrap();
+        fs::set_permissions(src.join("a.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink("a.txt", src.join("l")).unwrap();
+        let sh =
+            |cmd: &str| assert!(Command::new("sh").arg("-c").arg(cmd).current_dir(&src).status().unwrap().success());
+        sh("7zz a -bso0 -snl ../t.7z . && 7zz a -bso0 -snl -ms=off ../n.7z . && 7zz a -bso0 -snl ../t.zip . \
+            && bsdtar -czf ../t.tar.gz . && bsdtar -cf ../t.tar . && bsdtar --lzip -cf ../t.tar.lz .");
+        for name in ["t.7z", "n.7z", "t.zip", "t.tar.gz", "t.tar", "t.tar.lz"] {
+            let a = Archive::open(&tmp.join(name), "").unwrap();
+            let entry = |p: &str| a.entries.iter().find(|e| e.item.path == Path::new(p)).unwrap().details.clone();
+            let tar = name.contains(".tar");
+            assert_eq!(entry("a.txt").mode, Some(0o640), "{name}");
+            assert_eq!(entry("a.txt").crc.as_deref(), (!tar).then_some("363A3020"), "{name}");
+            // 7zz lists the targets of links in tar archives only; 7z and zip store them as the contents.
+            assert_eq!(entry("l").target, tar.then(|| "a.txt".into()), "{name}");
+            if !tar {
+                let link = a.entries.iter().find(|e| e.item.path == Path::new("l")).unwrap();
+                assert_eq!(Job::default().link_target(&a.path, link, ""), Some("a.txt".into()), "{name}");
+            }
+            assert_eq!(entry("a.txt").user.is_some(), tar, "{name}");
+            let (solid, method) = match name {
+                "t.7z" => (Some(true), "LZMA2"),
+                "n.7z" => (Some(false), "LZMA2"),
+                "t.zip" => (Some(false), "Deflate"),
+                "t.tar" => (None, ""),
+                "t.tar.gz" => (Some(true), "gzip"),
+                _ => (Some(true), "lzip"),
+            };
+            let p = a.properties(read_properties(&a.path, ""));
+            assert_eq!((p.solid, p.encrypted), (solid, false), "{name}");
+            assert!(p.method.as_deref().unwrap_or("").contains(method), "{name}: {p:?}");
+            let format = if tar {
+                "Tar"
+            } else if name == "t.zip" {
+                "ZIP"
+            } else {
+                "7z"
+            };
+            assert_eq!(p.format, format, "{name}");
+            // Packed sizes: 7z lists that of a solid block with its first file only.
+            let packed = |p: &str| entry(p).packed;
+            assert_eq!(packed("d/b.txt").is_some(), name == "n.7z" || name == "t.zip", "{name}");
+            let all = a.totals(&[]);
+            // With the link's target, `a.txt`, as its size in 7z and zip.
+            let size = if tar { 10007 } else { 10012 };
+            assert_eq!((all.files, all.folders, all.size, all.size_unknown), (4, 2, size, false), "{name}");
+            assert_eq!(all.packed.is_some(), name == "n.7z" || name == "t.zip", "{name}");
+            let d = a.totals(&["d".into()]);
+            assert_eq!((d.files, d.folders, d.size), (2, 2, 10001), "{name}");
+            let some = a.totals(&["d/e".into(), "a.txt".into()]);
+            assert_eq!((some.files, some.folders, some.size), (2, 1, 7), "{name}");
+        }
         fs::remove_dir_all(tmp).unwrap();
     }
 

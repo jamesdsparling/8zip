@@ -1,6 +1,6 @@
 //! Tar archives, with `bsdtar`.
 use super::{
-    Entry, Job, clean, error_text, is_tar,
+    Details, Entry, Job, clean, error_text, is_tar,
     job::{Log, wait},
     set_folders, time,
 };
@@ -79,6 +79,15 @@ pub(super) fn compression(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// The compression of a tar archive that 7zz doesn't read: bsdtar does.
+pub(super) fn other_compression(path: &Path) -> Option<&'static str> {
+    match *head(path).first_chunk::<4>()? {
+        [b'L', b'Z', b'I', b'P'] => Some("lzip"),
+        [0x04, 0x22, 0x4d, 0x18] => Some("lz4"),
+        _ => None,
+    }
+}
+
 /// How many threads 7zz gets to decompress an xz file, at least 1. Each thread reads a block ahead, which costs memory
 /// and makes the progress too optimistic, so large blocks get fewer threads.
 fn xz_threads(path: &Path) -> u64 {
@@ -91,6 +100,24 @@ fn xz_threads(path: &Path) -> u64 {
     let size = head[14..].split_inclusive(|b| b & 0x80 == 0).nth(1);
     let size = size.map_or(u64::MAX, |n| n.iter().rev().fold(0, |v, b| v << 7 | (b & 0x7f) as u64));
     ((150 << 20) / size.max(1)).clamp(1, 6)
+}
+
+/// Whether the file at `path` is a tar archive that isn't compressed: it starts with a header.
+pub(super) fn is_uncompressed_tar(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let _ = File::open(path).and_then(|f| f.take(512).read_to_end(&mut head));
+    // The magic of POSIX and GNU tar. Old tar has none, but checksums its header.
+    head.get(257..262) == Some(b"ustar")
+        || head.len() == 512
+            && head.get(148..156).is_some_and(|sum| {
+                let stored = std::str::from_utf8(sum).ok().map(|s| s.trim_matches([' ', '\0']));
+                let sum: u32 = head
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| if (148..156).contains(&i) { 32 } else { u32::from(*b) })
+                    .sum();
+                stored.and_then(|s| u32::from_str_radix(s, 8).ok()) == Some(sum)
+            })
 }
 
 /// An entry in an mtree listing: `name key=value key=value`.
@@ -139,6 +166,13 @@ pub(super) fn list_tar(path: &Path, job: &Job) -> Result<Vec<Entry>, String> {
                 links: Arc::default(),
                 rewritten: false,
                 folders: Arc::default(),
+                details: Details {
+                    mode: get("mode=").and_then(|m| u32::from_str_radix(m, 8).ok()),
+                    user: get("uname=").map(|u| unescape(u.as_bytes()).to_string_lossy().into_owned()),
+                    group: get("gname=").map(|g| unescape(g.as_bytes()).to_string_lossy().into_owned()),
+                    target: get("link=").map(|t| unescape(t.as_bytes())),
+                    ..Details::default()
+                },
                 name,
             })
         })
