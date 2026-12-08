@@ -267,11 +267,17 @@ impl Pane {
         add_list_keys(&view);
         self.add_context_menus();
         self.add_background_click();
-        // GTK would keep the row at the top in view, wherever it moves to.
+        // As in Nautilus, the first selected row stays in view wherever it moves to; without a selection the list starts
+        // at the top. GTK would keep the row at the top in view instead. The list is sorted again before this runs: the
+        // sorter of its model was connected first, in `list`.
         let v = view.downgrade();
+        let s = self.selection.downgrade();
         view.sorter().unwrap().connect_changed(move |_, _| {
-            if let Some(view) = v.upgrade().filter(|v| v.model().is_some_and(|m| m.n_items() > 0)) {
-                view.scroll_to(0, None, gtk::ListScrollFlags::NONE, None);
+            let (Some(view), Some(selection)) = (v.upgrade(), s.upgrade()) else { return };
+            if selection.n_items() > 0 {
+                let first = selection.selection().minimum();
+                let row = if first < selection.n_items() { first } else { 0 };
+                view.scroll_to(row, None, gtk::ListScrollFlags::NONE, None);
             }
         });
         // As in Nautilus, a row of the selection opens the whole selection.
