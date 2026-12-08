@@ -195,28 +195,38 @@ impl Pane {
 
     /// Selects the items at `paths` that are in the list and focuses the first of them. With `scroll`, scrolls the list
     /// there; otherwise to that first item if it is out of view.
-    fn restore(&self, paths: Vec<PathBuf>, scroll: Option<f64>) {
+    fn restore(self: &Rc<Self>, paths: Vec<PathBuf>, scroll: Option<f64>) {
+        if let Some(id) = self.restoring.take() {
+            id.remove();
+        }
         let set = gtk::Bitset::new_empty();
         for n in 0..self.selection.n_items() {
             if item_of(self.selection.item(n)).is_some_and(|i| paths.contains(&i.path)) {
                 set.add(n);
             }
         }
-        if let Some(scroll) = scroll
-            && let Some(adjustment) = self.view.vadjustment()
-        {
-            adjustment.set_value(scroll);
-            // The list is as long as its new rows only once it has laid them out.
-            if adjustment.value() < scroll {
-                let handler = Rc::new(Cell::new(None));
-                let h = handler.clone();
-                handler.set(Some(adjustment.connect_upper_notify(move |a| {
-                    a.set_value(scroll);
-                    if let Some(h) = h.take() {
-                        a.disconnect(h);
+        if let Some(scroll) = scroll {
+            // Until the list has laid out the new rows, its height and their positions are the old folder's. The next
+            // frame lays them out; the one after starts with them in place, and scrolls before its own layout.
+            let frames = Cell::new(0);
+            let id = self.view.add_tick_callback(glib::clone!(
+                #[weak(rename_to = p)]
+                self,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move |view, _| {
+                    frames.set(frames.get() + 1);
+                    if frames.get() < 2 {
+                        return glib::ControlFlow::Continue;
                     }
-                })));
-            }
+                    if let Some(adjustment) = view.vadjustment() {
+                        adjustment.set_value(scroll);
+                    }
+                    p.restoring.take();
+                    glib::ControlFlow::Break
+                }
+            ));
+            *self.restoring.borrow_mut() = Some(id);
         }
         if !set.is_empty() {
             let keep = gtk::ScrollInfo::new();

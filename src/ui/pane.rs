@@ -34,6 +34,8 @@ pub(crate) struct Pane {
     pub(super) forward: RefCell<Vec<Visit>>,
     /// The archive it last offered to the file manager, while it does.
     pub(super) browsed: RefCell<Option<Browsed>>,
+    /// Gives a folder back its scroll position once the list has laid out its rows (see `Pane::restore`).
+    pub(super) restoring: RefCell<Option<gtk::TickCallbackId>>,
     /// Called after it has listed a folder, so that the window can show where it is.
     pub(super) shown: RefCell<Box<Shown>>,
 }
@@ -82,6 +84,7 @@ impl Pane {
             back: RefCell::default(),
             forward: RefCell::default(),
             browsed: RefCell::default(),
+            restoring: RefCell::default(),
             shown: RefCell::new(Box::new(|_| {})),
         });
         this.connect_list();
