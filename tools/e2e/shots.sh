@@ -14,7 +14,7 @@
 #         Coordinates are inside the window of the step's app. @APP focuses that app's window first, and later steps
 #         go to it too; the first app is the default.
 # Writes out-dir/00-start.png once the windows have drawn, then out-dir/NN-NAME.png after each step, once the screen
-# is still. NAME defaults to the action and its arguments.
+# is still. NAME defaults to the action and its arguments. Logs and the session's HOME go to out-dir/session/.
 # Env: E2E_SIZE "WxH" of each app's window (default 960x560), DARK=1 for the dark style.
 # Example: tools/e2e/shots.sh /tmp/shots 8zip=a.7z nautilus=a/ -- 'zoom-in: key ctrl+plus' '@nautilus key ctrl+plus'
 set -euo pipefail
@@ -33,6 +33,7 @@ if [ -z "${E2E_SHELL:-}" ]; then
 fi
 size=${E2E_SIZE:-960x560}
 E2E_SIZE=$((${size%x*} * ${#apps[@]}))x${size#*x}
+shots=$out out=$out/session
 mkdir -p "$out"
 . tools/e2e/session.sh
 use_keyboard
@@ -46,8 +47,10 @@ for i in "${!apps[@]}"; do
     wait_windows $((i + 1))
 done
 pointer_start
+# Out of the way, so that no tooltip shows.
+pointer "move $((width - 1)) $((height - 1))"
 wait_still 10
-grim "$out/00-start.png"
+grim "$shots/00-start.png"
 current=${apps[0]}
 # Where the current app's window is: "X Y".
 origin() { swaymsg -t get_tree | jq -r --arg a "$(app_id "$current")" 'first(.. | objects | select(.app_id? == $a)) | "\(.rect.x) \(.rect.y)"'; }
@@ -82,6 +85,6 @@ for step in "$@"; do
     *) echo "unknown action in step $n: $step" >&2; exit 2 ;;
     esac
     wait_still
-    grim "$out/$(printf %02d $n)-$name.png"
+    grim "$shots/$(printf %02d $n)-$name.png"
 done
-echo "screenshots in $out"
+echo "screenshots in $shots"

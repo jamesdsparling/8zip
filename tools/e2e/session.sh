@@ -23,6 +23,8 @@ xwayland disable
 exec sh -c 'echo "\$WAYLAND_DISPLAY \$SWAYSOCK" > $run/ready'
 CONF
 export XDG_RUNTIME_DIR=$run HOME=$out/home GSETTINGS_BACKEND=memory GTK_A11Y=none GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland
+# Not udisks: Nautilus would list the host's disks.
+export GIO_USE_VOLUME_MONITOR=unix
 export XDG_CONFIG_HOME=$HOME/.config XDG_CACHE_HOME=$HOME/.cache XDG_DATA_HOME=$HOME/.local/share XDG_STATE_HOME=$HOME/.local/state
 [ -z "${DARK:-}" ] || export ADW_DEBUG_COLOR_SCHEME=prefer-dark
 unset WAYLAND_DISPLAY SWAYSOCK DISPLAY DBUS_SESSION_BUS_ADDRESS
@@ -44,17 +46,20 @@ wait_for() {
     until "$@"; do [ $SECONDS -lt $deadline ] || return 1; sleep 0.1; done
 }
 # Waits until the screen stops changing (two equal frames 0.3 s apart), for up to $1 seconds (default 5), so that
-# windows have drawn their contents. A blinking text cursor or a spinner can keep it waiting the whole time. Logs how
-# long it waited in $out/still.log.
+# windows have drawn their contents. A blinking text cursor or a spinner can keep it waiting the whole time. If grim
+# fails, waits the whole time. Logs how long it waited in $out/still.log.
 wait_still() {
     local start=${EPOCHREALTIME/./} deadline=$((SECONDS + ${1:-5})) a=$run/still-a.ppm b=$run/still-b.ppm r=timeout
-    grim -t ppm "$a" 2>/dev/null || return 0
-    while [ $SECONDS -lt $deadline ]; do
-        sleep 0.3
-        grim -t ppm "$b" 2>/dev/null || return 0
-        cmp -s "$a" "$b" && { r=still; break; }
-        mv "$b" "$a"
-    done
+    if ! grim -t ppm "$a" 2>/dev/null; then
+        r="grim failed, slept"; sleep "${1:-5}"
+    else
+        while [ $SECONDS -lt $deadline ]; do
+            sleep 0.3
+            grim -t ppm "$b" 2>/dev/null || { r="grim failed, slept"; [ $SECONDS -ge $deadline ] || sleep $((deadline - SECONDS)); break; }
+            cmp -s "$a" "$b" && { r=still; break; }
+            mv "$b" "$a"
+        done
+    fi
     echo "$r after $(((${EPOCHREALTIME/./} - start) / 1000)) ms (${FUNCNAME[1]}:${BASH_LINENO[0]})" >> "$out/still.log"
 }
 
@@ -78,7 +83,8 @@ key() {
 # Starts one virtual pointer for the whole run (a new one per click loses presses in sway).
 pointer_start() { exec 5> >("$root/target/debug/examples/vpointer" "$width" "$height" >>"$out/pointer.log" 2>&1); }
 # Sends `examples/vpointer` commands (`move X Y`, `press [BUTTON]`, `release [BUTTON]`, `sleep MS`), one per argument,
-# and returns once they have run.
+# and returns after the time they should take (their sleeps plus 20 ms each and 100 ms): vpointer sends no
+# acknowledgement, so this is an estimate.
 pointer() {
     local c ms=100
     for c in "$@"; do case $c in "sleep "*) ms=$((ms + ${c#sleep })) ;; *) ms=$((ms + 20)) ;; esac; done

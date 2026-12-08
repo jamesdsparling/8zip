@@ -31,13 +31,14 @@ open_first_row; shot ab
 differ root a; differ a ab
 pointer "press 8" "release 8"; shot back1; same back1 a
 pointer "press 8" "release 8"; shot back2; same back2 root
-pointer "press 8" "release 8"; shot back3; same back3 root
+# Where nothing may change, the screen is still at once: give the app a second to get it wrong.
+pointer "press 8" "release 8"; sleep 1; shot back3; same back3 root
 pointer "press 9" "release 9"; shot fwd1; same fwd1 a
 pointer "press 9" "release 9"; shot fwd2; same fwd2 ab
-pointer "press 9" "release 9"; shot fwd3; same fwd3 ab
+pointer "press 9" "release 9"; sleep 1; shot fwd3; same fwd3 ab
 # Going somewhere new drops the folders ahead.
 pointer "press 8" "release 8" "press 8" "release 8"; open_first_row; shot new; same new a
-pointer "press 9" "release 9"; shot fwd4; same fwd4 a
+pointer "press 9" "release 9"; sleep 1; shot fwd4; same fwd4 a
 pointer "press 8" "release 8"; shot back4; same back4 root
 # Alt+Left and Alt+Right do the same.
 key alt+Right; shot alt1; same alt1 a
