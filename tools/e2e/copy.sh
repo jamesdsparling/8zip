@@ -49,7 +49,7 @@ while [ $SECONDS -lt $deadline ]; do diff -r "$EXPECT" "$out/dest" >/dev/null 2>
 wait_still
 grim "$out/pasted.png" || true
 echo "== $fm: dest contains:"; (cd "$out/dest" && find . -mindepth 1 | sort)
-echo "-- source log"; grep -v WARNING "$out/source.log" | tail -20
+echo "-- source log"; { grep -v WARNING "$out/source.log" || true; } | tail -20
 diff -r "$EXPECT" "$out/dest" || fail "contents differ"
 # The file manager's own copy replaces ours: the mount must drop it once unused (10 s idle, then eviction).
 click 1400 750
