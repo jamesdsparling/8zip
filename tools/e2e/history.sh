@@ -11,8 +11,10 @@ mkdir -p "$out"
 out=$(realpath "$out")
 mkdir -p "$out/tree/a/b"
 echo c > "$out/tree/a/b/c.txt"
-# Enough folders after `a` to scroll.
-for n in $(seq -w 0 39); do mkdir -p "$out/tree/z$n/y"; done
+# Hundreds of folders after `a`, so that the rows of a restored position are far from those laid out first; z249 is
+# long too.
+for n in $(seq -w 0 299); do mkdir -p "$out/tree/z$n/y"; done
+for n in $(seq -w 0 299); do echo "$n" > "$out/tree/z249/f$n"; done
 (cd "$out/tree" && rm -f ../t.7z && 7zz a -bso0 ../t.7z a z*)
 . tools/e2e/session.sh
 use_keyboard
@@ -22,12 +24,15 @@ wait_still
 pointer_start
 # The header shows the folder: its pixels tell the folders apart.
 shot() { wait_still; grim "$out/$1.png"; grim -g "0,0 1600x47" -t ppm "$out/$1.ppm"; }
-# The whole window, for the scroll position and the selection.
-whole() { wait_still; grim "$out/$1.png"; grim -t ppm "$out/$1.ppm"; }
+# The window up to the Size column, for the scroll position and the selection: that column is as wide as the longest
+# size of the rows laid out so far.
+whole() { wait_still; grim "$out/$1.png"; grim -g "0,0 1300x900" -t ppm "$out/$1.ppm"; }
 open_first_row() { pointer "move 40 113" press release "sleep 100" press release; }
 # Text can be drawn a few pixels differently; another folder changes hundreds.
-alike() { [ "$(cmp -l "$out/$1.ppm" "$out/$2.ppm" | wc -l)" -lt 30 ]; }
-same() { if alike "$1" "$2"; then echo "ok   $1 = $2"; else echo "FAIL $1 != $2"; fail=1; fi; }
+# $3: how many bytes may differ (default 30). Icons of a whole window can be drawn a few pixels differently too; a list
+# scrolled a row away, or rows not drawn, differs by tens of thousands.
+alike() { [ "$(cmp -l "$out/$1.ppm" "$out/$2.ppm" | wc -l)" -lt "${3:-30}" ]; }
+same() { if alike "$1" "$2" "${3:-}"; then echo "ok   $1 = $2"; else echo "FAIL $1 != $2"; fail=1; fi; }
 differ() { if alike "$1" "$2"; then echo "FAIL $1 = $2"; fail=1; else echo "ok   $1 != $2"; fi; }
 fail=0
 shot root
@@ -54,13 +59,17 @@ key alt+Left; key Return; shot reopen; same reopen a
 key alt+Left
 # Away from the rows: a hovered row would differ.
 pointer "move 800 30"
-# z19, at the top of a list scrolled halfway.
-key End; for _ in $(seq 20); do key Up; done; whole picked
-key Return; shot z19
-key alt+Left; whole restored; same restored picked
-key alt+Right; shot fwd5; same fwd5 z19
+# z249, at the top of a list scrolled far down; then the end of z249. The whole window also shows that the rows
+# below the selection are drawn.
+key End; for _ in $(seq 50); do key Up; done; whole picked
+key Return; shot z249; key End; whole child
+key alt+Left; whole restored; same restored picked 1000
+key alt+Right; whole fwd5; same fwd5 child 1000
 # Up gives the folder back its scroll position too, as the back button would.
-key alt+Up; whole upped; same upped picked
-key Return; shot up; same up z19
+key alt+Up; whole upped; same upped picked 1000
+key Return; shot up; same up z249
+# The same with a short folder in between: z200 at the top.
+key alt+Left; for _ in $(seq 49); do key Up; done; whole picked2
+key Return; key alt+Left; whole restored2; same restored2 picked2 1000
 [ $fail = 0 ] && echo PASS
 exit $fail
