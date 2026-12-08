@@ -98,8 +98,8 @@ impl Window {
         let content = adw::ToolbarView::builder().content(&pane.toasts).build();
         content.add_top_bar(&header);
         content.add_bottom_bar(&pane.jobs);
-        // As in Nautilus (`nautilus-window.blp`): in a narrow window, the history buttons move to a bottom bar, and so do
-        // the buttons for the archive, leaving room for the path bar.
+        // As in Nautilus (`nautilus-window.blp`): in a narrow window, the history buttons move to a bottom bar, and so
+        // do the buttons for the archive, leaving room for the path bar.
         let bar = gtk::ActionBar::builder().revealed(false).build();
         let (bar_browse, bar_extract) = archive_buttons();
         bar.pack_start(&history_buttons());
