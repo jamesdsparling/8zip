@@ -63,3 +63,17 @@ name gets the next free one, `a (2)`. Items that can't be moved stay in the new 
 ## Language: Rust, gtk4-rs, libadwaita
 
 `fuser` and the GTK bindings cover everything needed; nothing found so far needs another language.
+
+## GUI: one `Window`, its methods split by area
+
+`src/main.rs` only starts the application and handles the command-line options. The GUI is in `src/ui/`: `window.rs`
+defines `Window` and builds its widgets, and each other module adds the `Window` methods of one area, so that a feature
+touches few files:
+
+- `list.rs`: the list model, columns, cells, sorting, zoom classes, selection and filling a folder.
+- `navigate.rs`: opening an archive (with its password) and moving between folders, with the back and forward history.
+- `path_bar.rs`: the path bar, the location entry and their actions.
+- `menu.rs`: the main menu and the zoom actions. `mod.rs`: what the application sets up once it starts.
+- `drag.rs`: drag-out and serving dropped files from the mount. `launch.rs`: opening a file in another application.
+- `extract.rs`: extraction and its progress rows. `dialogs.rs`: the dialogs that ask or warn.
+- `shared.rs`: the state all windows share, such as the mount.
