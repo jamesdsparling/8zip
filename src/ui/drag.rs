@@ -186,8 +186,6 @@ impl Pane {
         let copied = Copied { content, payload: payload.clone(), released: released.clone() };
         *self.shared.copied.borrow_mut() = Some(copied);
         let this = self.clone();
-        // Nothing is extracted until a paste, which may never come.
-        let archive = only(&archive, &paths);
         glib::spawn_future_local(async move {
             if wanted(&payload, Some(&released)).await {
                 this.serve_while(archive, payload, paths, IDLE, Some(released)).await;
