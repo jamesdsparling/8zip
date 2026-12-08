@@ -30,6 +30,9 @@ const fn list_key(
     Key { section, title, action, window: &[], list }
 }
 
+/// The action of a key that GTK handles itself, which only the shortcuts dialog lists.
+const GTK_KEY: &str = "";
+
 /// Every shortcut of 8zip, in the order of the shortcuts dialog.
 pub(super) const KEYS: &[Key] = &[
     list_key("Actions", "Open", "win.open", &["Return"]),
@@ -43,6 +46,9 @@ pub(super) const KEYS: &[Key] = &[
     key("View", "Show/Hide Hidden Files", "app.show-hidden", &["<Control>h"]),
     list_key("Select", "Select All", "win.select-all", &["<Control>a"]),
     list_key("Select", "Invert Selection", "win.invert-selection", &["<Shift><Control>i"]),
+    // The rows' own key in GTK, listed as in Nautilus. With it the dialog has enough shortcuts for libadwaita to show
+    // the section filter buttons that Nautilus's has (`N_MIN_SHORTCUTS` in `adw-shortcuts-dialog.c`).
+    list_key("Select", "Toggle Selection of Focused Item", GTK_KEY, &["<Control>space"]),
     key("Navigation", "Go Back", "win.back", &["<Alt>Left"]),
     key("Navigation", "Go Forward", "win.forward", &["<Alt>Right"]),
     Key { section: "Navigation", title: "Go Up", action: "win.up", window: &["<Alt>Up"], list: &["BackSpace"] },
@@ -63,7 +69,7 @@ pub(super) fn set_accels(app: &adw::Application) {
 /// The keys that work only while `list` has the focus.
 pub(super) fn add_list_keys(list: &impl IsA<gtk::Widget>) {
     let keys = gtk::ShortcutController::new();
-    for k in KEYS.iter().filter(|k| !k.list.is_empty()) {
+    for k in KEYS.iter().filter(|k| !k.list.is_empty() && k.action != GTK_KEY) {
         let trigger = gtk::ShortcutTrigger::parse_string(&k.list.join("|"));
         keys.add_shortcut(gtk::Shortcut::new(trigger, Some(gtk::NamedAction::new(k.action))));
     }
@@ -104,6 +110,14 @@ mod tests {
                 assert!(seen.insert(*accel), "{accel} twice");
             }
         }
+    }
+
+    /// libadwaita shows the section filter buttons, as in Nautilus, from 4 sections and 20 shortcuts on
+    /// (`N_MIN_SECTIONS` and `N_MIN_SHORTCUTS` in `adw-shortcuts-dialog.c`).
+    #[test]
+    fn shortcuts_dialog_has_section_filters() {
+        let sections: HashSet<_> = KEYS.iter().map(|k| k.section).collect();
+        assert!(sections.len() >= 4 && KEYS.len() >= 20);
     }
 
     #[test]
