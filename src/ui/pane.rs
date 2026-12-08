@@ -138,6 +138,16 @@ impl Pane {
         });
         this.connect_list();
         this.add_copy();
+        // A closed window shows no archive: the one still being opened stops (see `Pane::load`).
+        window.connect_unrealize(glib::clone!(
+            #[weak]
+            this,
+            move |_| {
+                if let Some(job) = this.opening.take() {
+                    job.cancel();
+                }
+            }
+        ));
         this
     }
 
