@@ -73,14 +73,12 @@ impl Pane {
             .css_classes(["view"])
             .can_target(false)
             .build();
-        let shown = selection.clone();
-        let update = glib::clone!(
+        folder_empty.set_visible(selection.n_items() == 0);
+        selection.connect_items_changed(glib::clone!(
             #[weak]
             folder_empty,
-            move || folder_empty.set_visible(shown.n_items() == 0)
-        );
-        update();
-        selection.connect_items_changed(move |_, _, _, _| update());
+            move |s, _, _, _| folder_empty.set_visible(s.n_items() == 0)
+        ));
         let overlay =
             gtk::Overlay::builder().child(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build()).build();
         overlay.add_overlay(&folder_empty);
