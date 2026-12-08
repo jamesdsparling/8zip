@@ -100,6 +100,9 @@ app_chooser_portal() {
     # Each is started directly and waited for by name: a call to a name nobody owns yet would start the host's.
     "$frontend/libexec/xdg-permission-store" >>"$out/portal.log" 2>&1 &
     wait_for 10 owned org.freedesktop.impl.portal.PermissionStore
+    # It mounts in $run/doc, which cleanup unmounts.
+    "$frontend/libexec/xdg-document-portal" >>"$out/portal.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.portal.Documents
     "$backend/libexec/xdg-desktop-portal-gtk" >>"$out/portal.log" 2>&1 &
     wait_for 10 owned org.freedesktop.impl.portal.desktop.gtk
     XDG_DESKTOP_PORTAL_DIR=$run/portals "$frontend/libexec/xdg-desktop-portal" >>"$out/portal.log" 2>&1 &
