@@ -71,5 +71,8 @@ key Return; shot up; same up z249
 # The same with a short folder in between: z200 at the top.
 key alt+Left; for _ in $(seq 49); do key Up; done; whole picked2
 key Return; key alt+Left; whole restored2; same restored2 picked2 1000
+# Leaving a folder before its scroll position is back keeps that position, not the previous folder's.
+key alt+Right; "$wtype" -M alt -k Left -k Right -k Left -m alt
+key alt+Right; key alt+Left; whole rapid; same rapid picked2 1000
 [ $fail = 0 ] && echo PASS
 exit $fail
