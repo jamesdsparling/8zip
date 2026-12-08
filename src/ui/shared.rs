@@ -22,7 +22,7 @@ pub(crate) struct Shared {
     pub(crate) mount: RefCell<Option<LazyFs>>,
     pub(crate) drags: Cell<u32>,
     pub(crate) running: Cell<u32>,
-    /// Files opened in other applications.
+    /// Files opened in other applications and not evicted, while they are served.
     pub(crate) opened: RefCell<Vec<Arc<Payload>>>,
     /// What this application last put on the clipboard.
     pub(crate) copied: RefCell<Option<Copied>>,
@@ -114,6 +114,11 @@ impl Shared {
         {
             mount.unpublish(&copied.payload);
         }
+    }
+
+    /// Forgets an opened file, which is no longer busy.
+    pub(crate) fn close(&self, payload: &Arc<Payload>) {
+        self.opened.borrow_mut().retain(|p| !Arc::ptr_eq(p, payload));
     }
 
     pub(crate) fn busy(&self) -> bool {

@@ -9,6 +9,8 @@ use eightzip::{
 use gtk::{gdk, gio, glib, subclass::prelude::ObjectSubclassIsExt};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -184,6 +186,8 @@ impl Pane {
         let copied = Copied { content, payload: payload.clone(), released: released.clone() };
         *self.shared.copied.borrow_mut() = Some(copied);
         let this = self.clone();
+        // Nothing is extracted until a paste, which may never come.
+        let archive = only(&archive, &paths);
         glib::spawn_future_local(async move {
             if wanted(&payload, Some(&released)).await {
                 this.serve_while(archive, payload, paths, IDLE, Some(released)).await;
@@ -269,16 +273,19 @@ impl Pane {
     /// `serve`, which also ends once `released` is set and the files are unused, and then removes them.
     async fn serve_while(
         self: Rc<Self>,
-        archive: Rc<Archive>,
+        mut archive: Rc<Archive>,
         payload: Arc<Payload>,
         paths: Vec<PathBuf>,
         idle: Duration,
         released: Option<Rc<Cell<bool>>>,
     ) {
-        let version = || std::fs::metadata(&archive.path).and_then(|m| Ok((m.len(), m.modified()?))).ok();
+        let file = archive.path.clone();
+        let version = || std::fs::metadata(&file).and_then(|m| Ok((m.len(), m.modified()?))).ok();
         let dropped = version();
+        let opened = self.shared.opened.borrow().iter().any(|p| Arc::ptr_eq(p, &payload));
         // A single file that is opened can't lack any.
-        let mut warn = !self.shared.opened.borrow().iter().any(|p| Arc::ptr_eq(p, &payload));
+        let mut warn = !opened;
+        let mut whole = true;
         'serve: loop {
             let extracted = self.extract(&archive, &paths, || payload.data.clone(), Some(&payload)).await;
             payload.set(if extracted.is_some() { Phase::Ready } else { Phase::Failed });
@@ -296,8 +303,19 @@ impl Pane {
                     break;
                 }
             }
+            // They may never be read again: keep only their entries, not the whole listing for as long as the
+            // application runs.
+            if std::mem::take(&mut whole) {
+                archive = only(&archive, &paths);
+            }
+            if opened {
+                self.shared.close(&payload);
+            }
             if !wanted(&payload, released.as_ref()).await {
                 break;
+            }
+            if opened {
+                self.shared.opened.borrow_mut().push(payload.clone());
             }
             // The target was told the old names and sizes: other contents would be cut off.
             if version() != dropped {
@@ -305,11 +323,32 @@ impl Pane {
                 break;
             }
         }
+        if opened {
+            self.shared.close(&payload);
+        }
         // Failed files still on the clipboard are removed once it holds something else (`Shared::watch_clipboard`).
         if released.is_some_and(|r| r.get()) {
             self.unpublish(&payload);
         }
     }
+}
+
+/// The entries of `paths` only, which is all that serving them needs.
+fn only(archive: &Archive, paths: &[PathBuf]) -> Rc<Archive> {
+    let mut entries = archive.below(paths);
+    // The count of names below each folder of the archive (`Entry::folders`), shared by all its entries: only the
+    // folders of these names are looked up, which are the start of one.
+    if let Some(all) = entries.first().map(|e| e.folders.clone()) {
+        let mut names: Vec<&[u8]> = entries.iter().map(|e| e.name.as_bytes()).collect();
+        names.sort_unstable();
+        let starts =
+            |folder: &[u8]| names.get(names.partition_point(|n| *n < folder)).is_some_and(|n| n.starts_with(folder));
+        let some: HashMap<Vec<u8>, usize> =
+            all.iter().filter(|(f, _)| starts(f)).map(|(f, n)| (f.clone(), *n)).collect();
+        let some = Arc::new(some);
+        entries.iter_mut().for_each(|e| e.folders = some.clone());
+    }
+    Rc::new(Archive { path: archive.path.clone(), entries, password: archive.password.clone() })
 }
 
 /// Waits until evicted contents are read again. Returns false instead if `released` is set first.
@@ -345,5 +384,34 @@ mod tests {
         assert_eq!(not_copied(&links[..1]), "1 link not copied: a");
         assert_eq!(not_copied(&links[..3]), "3 links not copied: a, b, c");
         assert_eq!(not_copied(&links), "4 links not copied: a, b, c, …");
+    }
+
+    #[test]
+    fn only_dropped_entries() {
+        let names = ["a/x", "a/y", "b/z"];
+        let folders: HashMap<Vec<u8>, usize> = [("", 3), ("a", 2), ("b", 1)].map(|(f, n)| (f.into(), n)).into();
+        let folders = Arc::new(folders);
+        let entry = |n: &str| eightzip::archive::Entry {
+            name: n.into(),
+            encrypted: false,
+            links: Arc::default(),
+            rewritten: false,
+            folders: folders.clone(),
+            item: Item {
+                path: n.into(),
+                kind: Kind::File,
+                size: Some(1),
+                mtime: std::time::SystemTime::now(),
+                executable: false,
+            },
+            details: Default::default(),
+        };
+        let archive =
+            Archive { path: "t.7z".into(), entries: names.map(entry).into(), password: "p".to_owned().into() };
+        let only = only(&archive, &["a".into()]);
+        assert_eq!(only.entries.iter().map(|e| e.name.to_str().unwrap()).collect::<Vec<_>>(), ["a/x", "a/y"]);
+        let kept: HashMap<Vec<u8>, usize> = [("", 3), ("a", 2)].map(|(f, n)| (f.into(), n)).into();
+        assert!(only.entries.iter().all(|e| *e.folders == kept));
+        assert_eq!((only.path.as_path(), only.password.borrow().as_str()), (Path::new("t.7z"), "p"));
     }
 }
