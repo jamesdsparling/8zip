@@ -3,7 +3,8 @@
 # DARK=1 for the dark style.
 # Afterwards: a private D-Bus, XDG_RUNTIME_DIR=$run (a new directory), HOME=$out/home, WAYLAND_DISPLAY and SWAYSOCK of
 # the new sway, logs in $out/sway.log; everything stops and $run goes away on exit. `root` is the checkout.
-# Helpers: windows, wait_windows, has_app, wait_for, wait_still, use_keyboard, key, pointer_start, pointer.
+# Helpers: windows, wait_windows, has_app, wait_for, wait_still, use_keyboard, key, owned, app_chooser_portal,
+# pointer_start, pointer.
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 size=${E2E_SIZE:-1600x900} width=${size%x*} height=${size#*x}
 run=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/8zip-e2e.XXXX")
@@ -79,6 +80,30 @@ key() {
     args+=(-k "${parts[-1]}")
     [ ${#up[@]} = 0 ] || args+=(-s 300 "${up[@]}")
     "$wtype" "${args[@]}"
+}
+# Whether D-Bus name $1 has an owner (without starting it).
+owned() {
+    dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.NameHasOwner string:"$1" |
+        grep -q 'boolean true'
+}
+# Starts xdg-desktop-portal on the private bus with only the AppChooser of xdg-desktop-portal-gtk (fetched from nixpkgs),
+# so that Open With… shows the portal's app chooser (app id xdg-desktop-portal-gtk). Other portals stay absent: GTK keeps
+# its own file chooser. Its permission store keeps the app choices in $HOME. Call it before starting the app.
+app_chooser_portal() {
+    local frontend backend
+    frontend=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal)
+    backend=$(nix build --no-link --print-out-paths nixpkgs#xdg-desktop-portal-gtk)
+    # With XDG_DESKTOP_PORTAL_DIR set, the frontend reads portals.conf only from that directory.
+    mkdir -p "$run/portals"
+    ln -sf "$backend/share/xdg-desktop-portal/portals/gtk.portal" "$run/portals/"
+    printf '[preferred]\ndefault=none\norg.freedesktop.impl.portal.AppChooser=gtk\n' > "$run/portals/portals.conf"
+    # Each is started directly and waited for by name: a call to a name nobody owns yet would start the host's.
+    "$frontend/libexec/xdg-permission-store" >>"$out/portal.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.impl.portal.PermissionStore
+    "$backend/libexec/xdg-desktop-portal-gtk" >>"$out/portal.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.impl.portal.desktop.gtk
+    XDG_DESKTOP_PORTAL_DIR=$run/portals "$frontend/libexec/xdg-desktop-portal" >>"$out/portal.log" 2>&1 &
+    wait_for 10 owned org.freedesktop.portal.Desktop
 }
 # Starts one virtual pointer for the whole run (a new one per click loses presses in sway).
 pointer_start() { exec 5> >("$root/target/debug/examples/vpointer" "$width" "$height" >>"$out/pointer.log" 2>&1); }

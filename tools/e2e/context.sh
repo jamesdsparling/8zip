@@ -18,6 +18,19 @@ export GSETTINGS_SCHEMA_DIR=$out/schemas
 . tools/e2e/session.sh
 use_keyboard
 pointer_start
+# The default app for text files only leaves a mark, and the portal remembers it as chosen often enough to open it
+# without asking: so the chooser appears only because Open With… always asks.
+mkdir -p "$XDG_DATA_HOME/applications"
+printf '[Desktop Entry]\nType=Application\nName=Mark\nExec=touch %s %%f\nMimeType=text/plain;\n' "$out/marked" \
+    > "$XDG_DATA_HOME/applications/e2e-mark.desktop"
+printf '[MIME Cache]\ntext/plain=e2e-mark.desktop;\n' > "$XDG_DATA_HOME/applications/mimeinfo.cache"
+rm -f "${out:?}/marked"
+app_chooser_portal
+for a in dev.eightzip.EightZip ""; do
+    dbus-send --session --print-reply --dest=org.freedesktop.impl.portal.PermissionStore \
+        /org/freedesktop/impl/portal/PermissionStore org.freedesktop.impl.portal.PermissionStore.SetPermission \
+        string:desktop-used-apps boolean:true string:text/plain string:"$a" array:string:e2e-mark,3,3 >/dev/null
+done
 target/debug/8z "$out/t.7z" >>"$out/app.log" 2>&1 &
 wait_windows 1
 wait_still
@@ -29,6 +42,7 @@ shot() {
 alike() { [ "$(cmp -l "$out/$2.$1.ppm" "$out/$3.$1.ppm" | wc -l)" -lt 30 ]; }
 same() { if alike "$@"; then echo "ok   $2 = $3 ($1)"; else echo "FAIL $2 != $3 ($1)"; fail=1; fi; }
 differ() { if alike "$@"; then echo "FAIL $2 = $3 ($1)"; fail=1; else echo "ok   $2 != $3 ($1)"; fi; }
+gone() { ! has_app "$1"; }
 check() { if "$@"; then echo "ok   $*"; else echo "FAIL $*"; fail=1; fi; }
 # Rows are 52 px apart from y 113 in the standard zoom: docs, then notes.txt. Clicks go to the name column.
 row() { echo "move 40 $((113 + 52 * $1))"; }
@@ -83,7 +97,9 @@ check wait_for 10 test -f "$out/dest/notes.txt"
 check cmp -s "$out/dest/notes.txt" "$out/tree/notes.txt"
 # Open With…: the app chooser.
 click 1; shot before-with
-right "$(row 1)"; key w; sleep 2; shot open-with; differ all open-with before-with
-esc; sleep 1
+right "$(row 1)"; key w; check wait_for 10 has_app xdg-desktop-portal-gtk; shot open-with; differ all open-with before-with
+# Its Cancel (Escape doesn't close it here) closes it without opening anything.
+pointer "move 635 298" press release; check wait_for 5 gone xdg-desktop-portal-gtk; check [ "$(windows)" = 1 ]
+sleep 1; check [ ! -e "$out/marked" ]
 [ $fail = 0 ] && echo PASS
 exit $fail
