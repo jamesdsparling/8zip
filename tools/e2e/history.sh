@@ -61,15 +61,16 @@ key alt+Left
 pointer "move 800 30"
 # z249, at the top of a list scrolled far down; then the end of z249. The whole window also shows that the rows
 # below the selection are drawn.
-key End; for _ in $(seq 50); do key Up; done; whole picked
-key Return; shot z249; key End; whole child
+# The focus ring the keys drew goes after 3 s; as in Nautilus, a folder gone back, forward or up to shows none.
+key End; for _ in $(seq 50); do key Up; done; sleep 3.5; whole picked
+key Return; shot z249; key End; sleep 3.5; whole child
 key alt+Left; whole restored; same restored picked 1000
 key alt+Right; whole fwd5; same fwd5 child 1000
 # Up gives the folder back its scroll position too, as the back button would.
 key alt+Up; whole upped; same upped picked 1000
 key Return; shot up; same up z249
 # The same with a short folder in between: z200 at the top.
-key alt+Left; for _ in $(seq 49); do key Up; done; whole picked2
+key alt+Left; for _ in $(seq 49); do key Up; done; sleep 3.5; whole picked2
 key Return; key alt+Left; whole restored2; same restored2 picked2 1000
 # Leaving a folder before its scroll position is back keeps that position, not the previous folder's.
 key alt+Right; "$wtype" -M alt -k Left -k Right -k Left -m alt
