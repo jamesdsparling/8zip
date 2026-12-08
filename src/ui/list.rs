@@ -309,6 +309,7 @@ impl Pane {
         });
         self.add_sort_action();
         add_list_keys(&view);
+        self.add_space_key();
         self.add_context_menus();
         self.add_background_click();
         // As in Nautilus, the first selected row stays in view wherever it moves to; without a selection the list starts
@@ -405,6 +406,28 @@ impl Pane {
             }
         ));
         self.view.add_controller(click);
+    }
+
+    /// Space as in Nautilus (`nautilus_files_view_init` in `nautilus-files-view.c`): with a selection it previews it,
+    /// which does nothing without Sushi and nothing in 8zip; without one it falls through to GTK, which selects the
+    /// focused row. Ctrl+Space toggles the focused row, as GTK does. Keys in the context menus, which are children of
+    /// the list, stay theirs.
+    fn add_space_key(self: &Rc<Self>) {
+        let p = Rc::downgrade(self);
+        let space = gtk::CallbackAction::new(move |list, _| {
+            let Some(p) = p.upgrade() else { return glib::Propagation::Proceed };
+            let in_menu =
+                list.root().and_then(|r| r.focus()).is_some_and(|f| f.ancestor(gtk::Popover::static_type()).is_some());
+            (!in_menu && !p.selection.selection().is_empty()).into()
+        });
+        let keys = gtk::ShortcutController::new();
+        // Before the rows, which bind Space to selecting themselves.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.add_shortcut(gtk::Shortcut::new(
+            Some(gtk::KeyvalTrigger::new(gdk::Key::space, gdk::ModifierType::empty())),
+            Some(space),
+        ));
+        self.view.add_controller(keys);
     }
 
     /// Adds a column showing `text` at `xalign`, with the header `menu`. The `main` one has the icons and expands.
@@ -566,7 +589,11 @@ impl Pane {
                 Entry::new(i.clone(), count(&i), details)
             })
             .collect();
-        self.items.splice(0, self.items.n_items(), &rows);
+        // As in Nautilus, which empties the list before it fills it, no row has the focus in the new folder until a key
+        // moves it there, so none shows the focus ring: with the last row gone, the list itself takes the focus (see
+        // `Pane::new`). Replacing the rows at once would keep it on the first row.
+        self.items.remove_all();
+        self.items.splice(0, 0, &rows);
         self.selection.unselect_all();
         *self.dir.borrow_mut() = dir;
         (self.shown.borrow())(self);

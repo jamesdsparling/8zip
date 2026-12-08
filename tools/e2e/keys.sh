@@ -37,6 +37,8 @@ check() { if "$@"; then echo "ok   $*"; else echo "FAIL $*"; fail=1; fi; }
 # Rows are 52 px apart from y 113 in the standard zoom; clicks go to the name column.
 row() { echo "move 40 $((113 + 52 * $1))"; }
 fail=0
+# Return first thing after the start, with the focus in the list and nothing selected, opens nothing.
+shot start; key Return; sleep 1; shot start-return; same all start-return start; check [ "$(windows)" = 1 ]
 # Clicking empty space below the rows gives the list the focus without a selection.
 focus_list() { pointer "move 800 700" press release; }
 focus_list; shot root
@@ -44,6 +46,9 @@ focus_list; shot root
 pointer "$(row 0)" press release "sleep 100" press release; shot a-clicked
 key alt+Left; shot back; same head back root
 pointer "$(row 0)" press release; key Return; shot a-enter; same head a-enter a-clicked
+# As in Nautilus, no row of the folder entered has the focus ring, as after a double click; Down then shows it.
+same all a-enter a-clicked
+key Down; shot a-down; differ all a-down a-enter
 # Up: Backspace in the list, Alt+Up anywhere.
 key BackSpace; shot up-backspace; same head up-backspace back
 pointer "$(row 0)" press release; key Return; key alt+Up; shot up-alt; same head up-alt back
@@ -61,6 +66,12 @@ invert; shot none; differ all none all
 invert; shot all2; same all all2 all
 # Several selected rows open together: two folders do nothing.
 key Return; sleep 1; shot several; same all several all2
+# Space as in Nautilus: with a selection it does nothing (Nautilus previews the selection with Sushi); without one it
+# selects the focused row. Ctrl+Space toggles the focused row.
+focus_list; pointer "$(row 0)" press release; key ctrl+Down; shot space-moved
+key space; shot space-kept; same all space-kept space-moved
+key ctrl+Up; shot space-back; key ctrl+space; shot space-none; differ all space-none space-back
+key space; shot space-select; same all space-select space-back
 # Hidden files: hidden by default, shown with Ctrl+H, and still shown after a restart.
 focus_list; shot hidden-off
 key ctrl+h; shot hidden-on; differ rows hidden-on hidden-off
