@@ -13,6 +13,7 @@ use std::{
     process::Command,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 /// State shared by all windows. The application is single-instance, so it owns its mount and cache.
@@ -127,7 +128,8 @@ impl Shared {
     pub(crate) fn linger(self: &Rc<Self>) {
         if self.busy() {
             let (shared, hold) = (self.clone(), RefCell::new(Some(self.app.hold())));
-            glib::timeout_add_seconds_local(1, move || {
+            // Often, so that quitting during an extraction for Browse in Files ends soon after cancelling it.
+            glib::timeout_add_local(Duration::from_millis(100), move || {
                 if shared.busy() {
                     return glib::ControlFlow::Continue;
                 }
