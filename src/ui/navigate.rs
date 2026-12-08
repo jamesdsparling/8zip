@@ -147,6 +147,16 @@ impl Pane {
                     *this.archive.borrow_mut() = Some(archive.clone());
                     if let Some(visit) = reload {
                         let scroll = (inside == visit.dir).then_some(visit.scroll);
+                        // The history keeps only the folders still in the archive, and none twice in a row; after
+                        // falling back to a folder above, it must not lead to the folder shown either.
+                        for history in [&this.back, &this.forward] {
+                            let mut history = history.borrow_mut();
+                            history.retain(|v| exists(&archive, &v.dir));
+                            history.dedup_by(|a, b| a.dir == b.dir);
+                            while history.last().is_some_and(|v| v.dir == inside) {
+                                history.pop();
+                            }
+                        }
                         this.fill(inside);
                         // The loading page took the focus away; as in Nautilus, the list has it after a reload.
                         this.view.grab_focus();
@@ -171,6 +181,10 @@ impl Pane {
                     this.stack.set_visible_child_name(if this.archive.borrow().is_some() { "list" } else { "empty" });
                     if let Some(e) = e {
                         this.toast(&e);
+                    }
+                    // A failed or cancelled reload leaves the list as it was, with the focus.
+                    if reload.is_some() {
+                        this.view.grab_focus();
                     }
                 }
             }

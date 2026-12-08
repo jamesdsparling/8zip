@@ -161,7 +161,12 @@ impl Window {
                     w.pane.show(parent);
                 }
             }),
-            entry("reload", |w| w.pane.reload()),
+            entry("reload", |w| {
+                // Not while the location is being typed, which reloading would discard.
+                if w.header.visible_child_name().as_deref() != Some("entry") {
+                    w.pane.reload();
+                }
+            }),
             entry("open", |w| w.pane.open_selection()),
             entry("properties", |w| w.pane.show_properties()),
             entry("browse", |w| w.pane.browse()),
