@@ -4,16 +4,26 @@ columnview {
   padding: 0 24px;
 }
 
+/* The list reaches into the padding of the column view, so that a selection rectangle can start beside the rows, as in
+ * Nautilus. The rows keep their place with margins. */
 columnview > listview {
   --accent-bg-color: #959595;
   padding: 12px 0 20px;
+  margin: 0 -24px;
+  min-width: 48px;
+}
+
+/* The selection rectangle, grey as in Nautilus, which sets the accent colour of its list from the grey above. */
+columnview > listview > rubberband {
+  --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
+  border-radius: 6px;
 }
 
 /* The gap between two rows (border-spacing in Nautilus) is their transparent borders. The cells cover it, so that
  * drags can start there. The cell's box has the padding, as the drag source is the box. */
 columnview > listview > row {
   border: 4px solid transparent;
-  margin: 0 -4px;
+  margin: 0 20px;
   /* 9px inside the border, as in Nautilus. */
   border-radius: 13px;
   background-clip: padding-box;
@@ -40,7 +50,7 @@ columnview.compact > listview {
 
 columnview.compact > listview > row {
   border-width: 2px;
-  margin: 0 -2px;
+  margin: 0 22px;
   border-radius: 11px;
 }
 
