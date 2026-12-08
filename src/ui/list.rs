@@ -578,7 +578,7 @@ fn relative_date(time: &glib::DateTime, now: &glib::DateTime) -> Option<String> 
         _ => return None,
     })
 }
-// TEMP until the owns question is answered.
+/// `n` with its thousands grouped, as `%'d` writes them in Nautilus: `1,234`. The same as `grouped` in properties.rs.
 fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
