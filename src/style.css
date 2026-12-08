@@ -58,9 +58,9 @@ columnview.compact > listview > row > cell {
   margin: -2px 0;
 }
 
-/* The rows of Nautilus are as tall as its star buttons there (24px, 3px of it outside the cell). */
+/* A row 26px apart from the next, 22px of it highlighted, as measured in Nautilus 50.4. */
 columnview.compact > listview > row > cell > box {
-  padding: 5px 6px;
+  padding: 4px 6px;
   min-height: 18px;
 }
 
