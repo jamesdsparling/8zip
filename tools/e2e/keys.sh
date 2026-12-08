@@ -49,6 +49,9 @@ pointer "$(row 0)" press release; key Return; shot a-enter; same head a-enter a-
 # As in Nautilus, no row of the folder entered has the focus ring, as after a double click; Down then shows it.
 same all a-enter a-clicked
 key Down; shot a-down; differ all a-down a-enter
+# With no row focused, the Menu key points the menu at the selection, as Nautilus: as when the first row has the focus.
+key ctrl+a; key Menu; shot menu-focused; key Escape
+key alt+Up; key Return; key ctrl+a; key Menu; shot menu-unfocused; same rows menu-unfocused menu-focused; key Escape
 # Up: Backspace in the list, Alt+Up anywhere.
 key BackSpace; shot up-backspace; same head up-backspace back
 pointer "$(row 0)" press release; key Return; key alt+Up; shot up-alt; same head up-alt back

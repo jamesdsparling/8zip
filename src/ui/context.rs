@@ -7,7 +7,7 @@ use super::{list::item_of, pane::Pane};
 use adw::prelude::*;
 use eightzip::lazyfs::{Item, Kind};
 use gtk::{gdk, gio, glib, graphene};
-use std::rc::Rc;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 /// The menus of context.ui, and the names of their popovers among the children of the list.
 const SELECTION_MENU: &str = "selection-menu";
@@ -41,6 +41,8 @@ fn popover(builder: &gtk::Builder, menu: &str, view: &gtk::ColumnView) {
 /// `nautilus_mime_get_default_application_for_files`. The type comes from the name, as the files are not extracted yet;
 /// a name that doesn't tell it has none.
 fn default_app(items: impl Iterator<Item = Item>) -> Option<gio::AppInfo> {
+    // Thousands of files share a few types: each type's application is looked up once.
+    let mut apps: HashMap<glib::GString, Option<gio::AppInfo>> = HashMap::new();
     let mut found: Option<gio::AppInfo> = None;
     for item in items {
         let name = item.path.file_name()?;
@@ -48,7 +50,7 @@ fn default_app(items: impl Iterator<Item = Item>) -> Option<gio::AppInfo> {
         if item.kind != Kind::File || uncertain {
             return None;
         }
-        let app = gio::AppInfo::default_for_type(&mime, false)?;
+        let app = apps.entry(mime).or_insert_with_key(|m| gio::AppInfo::default_for_type(m, false)).clone()?;
         match &found {
             Some(f) if !f.equal(&app) => return None,
             Some(_) => {}
@@ -56,6 +58,11 @@ fn default_app(items: impl Iterator<Item = Item>) -> Option<gio::AppInfo> {
         }
     }
     found
+}
+
+thread_local! {
+    /// The cells of the lists with the widgets that show them, to find the row of an item (see `selected_row`).
+    static CELLS: RefCell<Vec<(glib::WeakRef<gtk::ListItem>, glib::WeakRef<gtk::Widget>)>> = RefCell::default();
 }
 
 impl Pane {
@@ -108,6 +115,10 @@ impl Pane {
 
     /// The right click on the item of `cell`, whose row shows `widget`.
     pub(super) fn add_context_click(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>, cell: &gtk::ListItem) {
+        CELLS.with_borrow_mut(|cells| {
+            cells.retain(|(c, w)| c.upgrade().is_some() && w.upgrade().is_some());
+            cells.push((cell.downgrade(), widget.upcast_ref().downgrade()));
+        });
         let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
         let (p, c, w) = (Rc::downgrade(self), cell.downgrade(), widget.upcast_ref().downgrade());
         click.connect_pressed(move |click, _, x, y| {
@@ -141,7 +152,10 @@ impl Pane {
         }
         let rect = match at {
             Some((x, y)) => gdk::Rectangle::new(x as i32, y as i32, 0, 0),
-            None => self.focused_row().unwrap_or(gdk::Rectangle::new(0, 0, 0, 0)),
+            None => self
+                .focused_row()
+                .or_else(|| items.then(|| self.selected_row()).flatten())
+                .unwrap_or(gdk::Rectangle::new(0, 0, 0, 0)),
         };
         popover.set_pointing_to(Some(&rect));
         popover.popup();
@@ -174,6 +188,32 @@ impl Pane {
         let bounds = focus.compute_bounds(&self.view)?;
         let (x, y, w, h) = (bounds.x(), bounds.y(), bounds.width(), bounds.height());
         Some(gdk::Rectangle::new(x as i32, y as i32, w as i32, h as i32))
+    }
+
+    /// The bounds in the list of the first selected row on screen, for the menu when no row has the focus, such as after
+    /// entering a folder and Ctrl+A. Nautilus points it at the selection then too (`get_selected_rectangle` in
+    /// `nautilus-files-view.c`).
+    fn selected_row(&self) -> Option<gdk::Rectangle> {
+        let mut selected: Vec<_> = CELLS.with_borrow(|cells| {
+            cells
+                .iter()
+                .filter_map(|(c, w)| Some((c.upgrade()?, w.upgrade()?)))
+                .filter(|(c, w)| c.is_selected() && w.is_mapped() && w.is_ancestor(&self.view))
+                .map(|(c, w)| (c.position(), w))
+                .collect()
+        });
+        selected.sort_by_key(|(n, _)| *n);
+        selected.into_iter().find_map(|(_, cell)| {
+            // The cell's row: the ancestor whose parent is the list of rows.
+            let mut row = cell;
+            while let Some(parent) = row.parent().filter(|p| p.css_name() != "listview") {
+                row = parent;
+            }
+            let b = row.compute_bounds(&self.view)?;
+            // Only a row in view: the list keeps a few rows beyond its edges.
+            (b.y() >= 0.0 && b.y() + b.height() <= self.view.height() as f32)
+                .then(|| gdk::Rectangle::new(b.x() as i32, b.y() as i32, b.width() as i32, b.height() as i32))
+        })
     }
 
     /// The Menu key and Shift+F10: the selection menu at the focused row, or the background menu with nothing selected.
