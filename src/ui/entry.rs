@@ -35,6 +35,15 @@ impl Entry {
         entry
     }
 
+    /// Sets how many items a folder holds, notifying `size` when it changes.
+    pub(super) fn set_count(&self, count: u64) {
+        let imp = self.imp();
+        if imp.is_dir.get() && imp.size.get() != count {
+            imp.size.set(count);
+            self.notify_size();
+        }
+    }
+
     pub(super) fn details(&self) -> &Details {
         self.imp().details.get().expect("set in new")
     }

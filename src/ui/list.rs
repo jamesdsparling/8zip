@@ -15,6 +15,7 @@ use eightzip::{
 };
 use gtk::{gdk, gio, glib};
 use std::{
+    cell::RefCell,
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -426,6 +427,23 @@ impl Pane {
                 p.add_drag(&row, cell);
                 p.add_context_click(&row, cell);
                 cell.set_child(Some(&row));
+                // A folder's count changes when hidden files are shown or hidden (see `recount`): the cell follows the
+                // size of the entry it shows.
+                let watched: RefCell<Option<(Entry, glib::SignalHandlerId)>> = RefCell::default();
+                let r = row.downgrade();
+                cell.connect_item_notify(move |cell| {
+                    if let Some((entry, handler)) = watched.take() {
+                        entry.disconnect(handler);
+                    }
+                    let Some(entry) = cell.item().and_downcast::<Entry>() else { return };
+                    let r = r.clone();
+                    let handler = entry.connect_size_notify(move |entry| {
+                        if let Some(row) = r.upgrade() {
+                            row.bind(entry, &text(entry), xalign);
+                        }
+                    });
+                    watched.replace(Some((entry, handler)));
+                });
             }
         ));
         factory.connect_bind(move |_, cell| {
@@ -555,28 +573,35 @@ impl Pane {
         self.stack.set_visible_child_name("list");
     }
 
-    /// Counts the items of the folders shown again, after hidden files were shown or hidden. Only the rows of folders whose
-    /// count changed are replaced, and those that were selected are selected again.
+    /// Counts the items of the folders shown again, after hidden files were shown or hidden. The rows stay as they are, so
+    /// the selection and the scroll position do too: each changed folder notifies its new count to its cells, the list is
+    /// sorted again if it is sorted by size, and the floating bar tells the new counts of the selection.
     fn recount(&self) {
         let Some(archive) = self.archive.borrow().clone() else { return };
         let counts = folder_counts(&archive.entries, &self.dir.borrow(), show_hidden(&self.shared.app));
-        let selected: BTreeSet<_> = self.selected_items().map(|i| i.path).collect();
-        let mut replaced = Vec::new();
+        let mut changed = false;
         for n in 0..self.items.n_items() {
             let Some(e) = self.items.item(n).and_downcast::<Entry>() else { continue };
             let count = counts.get(&e.item().path).copied().unwrap_or(0);
-            if e.item().kind == Kind::Dir && e.size() != count {
-                let new = Entry::new(e.item().clone(), count, e.details().clone());
-                self.items.splice(n, 1, &[new]);
-                if selected.contains(&e.item().path) {
-                    replaced.push(e.item().path.clone());
-                }
+            if e.is_dir() && e.size() != count {
+                e.set_count(count);
+                changed = true;
             }
         }
-        for n in 0..self.selection.n_items() {
-            if item_of(self.selection.item(n)).is_some_and(|i| replaced.contains(&i.path)) {
-                self.selection.select_item(n, false);
-            }
+        if !changed {
+            return;
+        }
+        let sorter = self.view.sorter().and_downcast::<gtk::ColumnViewSorter>();
+        if let Some(column) = sorter.and_then(|s| s.primary_sort_column())
+            && column.id().as_deref() == Some("size")
+            && let Some(sorter) = column.sorter()
+        {
+            sorter.changed(gtk::SorterChange::Different);
+        }
+        let selected = self.selection.selection();
+        if !selected.is_empty() {
+            let first = selected.minimum();
+            self.selection.selection_changed(first, selected.maximum() - first + 1);
         }
     }
 }
