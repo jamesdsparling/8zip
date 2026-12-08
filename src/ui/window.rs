@@ -144,6 +144,7 @@ impl Window {
         });
         this.connect_list();
         this.connect_path(&cancel);
+        this.add_copy();
         let w = Rc::downgrade(&this);
         this.up.connect_clicked(move |_| {
             let Some(w) = w.upgrade() else { return };

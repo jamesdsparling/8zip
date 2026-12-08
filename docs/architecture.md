@@ -43,6 +43,18 @@ files before it were served, so those can be corrupt.
 - Reads before the drop fail after 500 ms, so a file manager sniffing types on hover never triggers extraction.
 - Costs: a drop is written twice (cache, then destination), and FUSE (`fusermount3`) is required.
 
+## Copy and paste: the same mount
+
+Ctrl+C in the list publishes the selection on the mount as a drag does and puts the same offer on the clipboard, plus
+`x-special/gnome-copied-files`, which Nemo needs (Nautilus prefers it too). Nothing is extracted until a target first
+reads a file: the payload starts as `Evicted`, as if extracted and removed after a drop. Once the clipboard holds
+something else (`Shared::watch_clipboard`), files never pasted are removed at once, and pasted ones once the targets
+have stopped reading them. On Wayland the clipboard dies with the application, so it doesn't linger for it.
+Ctrl+C acts only while the list has the focus: application shortcuts come first, and would take it from text fields.
+
+`tools/e2e/copy.sh` pastes into Nautilus and Dolphin. Thunar and Nemo (GTK 3) never enable Paste in the headless sway,
+not even for files copied in Nautilus.
+
 ## Backends: the right tool per format, two of them
 
 `7zz` for everything except tar, `bsdtar` (libarchive) for `.tar` and `.tar.*` (`src/archive/`). `7zz` lists a
@@ -74,6 +86,6 @@ touches few files:
 - `navigate.rs`: opening an archive (with its password) and moving between folders, with the back and forward history.
 - `path_bar.rs`: the path bar, the location entry and their actions.
 - `menu.rs`: the main menu and the zoom actions. `mod.rs`: what the application sets up once it starts.
-- `drag.rs`: drag-out and serving dropped files from the mount. `launch.rs`: opening a file in another application.
+- `drag.rs`: drag-out, copying to the clipboard, and serving dropped or pasted files from the mount. `launch.rs`: opening a file in another application.
 - `extract.rs`: extraction and its progress rows. `dialogs.rs`: the dialogs that ask or warn.
-- `shared.rs`: the state all windows share, such as the mount.
+- `shared.rs`: the state all windows share, such as the mount and the copied files.

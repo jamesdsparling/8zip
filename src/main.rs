@@ -25,6 +25,7 @@ fn main() -> glib::ExitCode {
         drags: Cell::default(),
         running: Cell::default(),
         opened: RefCell::default(),
+        copied: RefCell::default(),
     });
     let s = shared.clone();
     let error = Rc::new(RefCell::new(None));

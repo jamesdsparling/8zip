@@ -1,11 +1,11 @@
-//! State shared by all windows: the drag mount and its cache.
+//! State shared by all windows: the drag mount, its cache and the copied files.
 
 use adw::prelude::*;
 use eightzip::{
     archive::Archive,
     lazyfs::{Item, LazyFs, Payload, Phase, remove_tree},
 };
-use gtk::glib;
+use gtk::{gdk, glib};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -22,6 +22,16 @@ pub(crate) struct Shared {
     pub(crate) running: Cell<u32>,
     /// Files opened in other applications.
     pub(crate) opened: RefCell<Vec<Arc<Payload>>>,
+    /// What this application last put on the clipboard.
+    pub(crate) copied: RefCell<Option<Copied>>,
+}
+
+/// Files put on the clipboard. They are served until the clipboard holds something else, then removed once unused.
+pub(crate) struct Copied {
+    pub(crate) content: gdk::ContentProvider,
+    pub(crate) payload: Arc<Payload>,
+    /// Set when the clipboard no longer holds `content`.
+    pub(crate) released: Rc<Cell<bool>>,
 }
 
 impl Shared {
@@ -48,6 +58,31 @@ impl Shared {
         let items: Vec<Item> = archive.below(paths).into_iter().map(|e| e.item).collect();
         let dir = mount.as_ref()?.publish(&items, &payload);
         Some((payload, dir))
+    }
+
+    /// Releases the copied files once the clipboard holds something else. Files never pasted are removed at once,
+    /// others once the targets have stopped reading them (`Window::serve`).
+    pub(crate) fn watch_clipboard(self: &Rc<Self>, clipboard: &gdk::Clipboard) {
+        let shared = Rc::downgrade(self);
+        clipboard.connect_changed(move |clipboard| {
+            let Some(shared) = shared.upgrade() else { return };
+            let held = |c: &Copied| clipboard.content().is_some_and(|content| content == c.content);
+            if shared.copied.borrow().as_ref().is_none_or(held) {
+                return;
+            }
+            shared.release();
+        });
+    }
+
+    /// Stops offering the copied files.
+    pub(crate) fn release(&self) {
+        let Some(copied) = self.copied.take() else { return };
+        copied.released.set(true);
+        if copied.payload.phase() == Phase::Failed
+            && let Some(mount) = self.mount.borrow().as_ref()
+        {
+            mount.unpublish(&copied.payload);
+        }
     }
 
     pub(crate) fn busy(&self) -> bool {

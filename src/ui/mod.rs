@@ -17,6 +17,7 @@ use menu::add_zoom_actions;
 
 use adw::prelude::*;
 use gtk::gdk;
+use std::rc::Rc;
 
 /// `name` with the characters replaced that could break the line or reorder the text around it.
 fn printable(name: &str) -> String {
@@ -27,16 +28,18 @@ fn printable(name: &str) -> String {
     name.replace(unsafe_char, "\u{fffd}")
 }
 
-/// Sets up the application once it starts: keys, the drag mount, style and the zoom actions. Returns why dragging out is
+/// Sets up the application once it starts: keys, the drag mount, the clipboard, style and the zoom actions. Returns why dragging out is
 /// unavailable, if it is.
-pub(crate) fn startup(app: &adw::Application, shared: &Shared) -> Option<String> {
+pub(crate) fn startup(app: &adw::Application, shared: &Rc<Shared>) -> Option<String> {
     app.set_accels_for_action("win.edit-location", &["<Control>l"]);
     app.set_accels_for_action("win.back", &["<Alt>Left"]);
     app.set_accels_for_action("win.forward", &["<Alt>Right"]);
+    app.set_accels_for_action("win.copy", &["<Control>c"]);
     let error = shared.mount().err();
     let css = gtk::CssProvider::new();
     css.load_from_string(include_str!("../style.css"));
     let display = gdk::Display::default().expect("GTK has a display");
+    shared.watch_clipboard(&display.clipboard());
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     add_zoom_actions(app);
     error

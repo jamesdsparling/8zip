@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drag a folder out of real archives into each file manager and compare the result; then `extract.sh`.
+# Drag a folder out of real archives into each file manager and compare the result; copy and paste one; then `extract.sh`.
 # Usage: tools/e2e/all.sh [out-dir]   (takes about a minute; screenshots and logs stay in out-dir)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -29,6 +29,13 @@ links() { SELECT="500 500 400 85" DRAG_FROM="450 123" t "links-$1" "$2" links.7z
 EXPECT="$out/no-links" links nautilus nautilus & pids+=($!)
 EXPECT="$out/no-links" SANDBOX=1 links sandboxed nautilus & pids+=($!)
 for fm in thunar nemo; do EXPECT="$out/links" links $fm $fm & pids+=($!); done
+# Ctrl+C in 8zip, Ctrl+V in the file manager. Thunar and Nemo (GTK 3) never enable Paste in the headless sway, not even
+# for files copied in Nautilus.
+c() { # name, file manager, archive
+    if EXPECT="${EXPECT:-$out/expect}" timeout 120 tools/e2e/copy.sh "$2" "$out/$1" "$out/$3" > "$out/$1.txt" 2>&1
+    then echo "PASS $1"; else echo "FAIL $1 (see $out/$1.txt)"; return 1; fi
+}
+for fm in nautilus dolphin; do for a in t.7z t.tar.gz; do c "copy-$fm-$a" "$fm" "$a" & pids+=($!); done; done
 { if tools/e2e/extract.sh "$out/extract" > "$out/extract.txt" 2>&1; then echo "PASS extract"
   else echo "FAIL extract (see $out/extract.txt)"; false; fi; } & pids+=($!)
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
