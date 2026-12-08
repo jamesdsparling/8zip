@@ -1,5 +1,6 @@
 //! The keyboard shortcuts: one table, which sets the keys of the actions and fills the shortcuts dialog. The keys are
-//! those of Nautilus (`nautilus-files-view.c`, `nautilus-window-slot.c`, `nautilus-window.c`, `nautilus-application.c`).
+//! those of Nautilus (`nautilus-files-view.c`, `nautilus-window-slot.c`, `nautilus-window.c`, `nautilus-application.c`),
+//! plus Backspace for Go Up, which the issue asks for.
 
 use adw::prelude::*;
 
