@@ -1,0 +1,175 @@
+//! Opening archives and moving between their folders, with the history of the back and forward buttons.
+
+use super::{list::item_of, window::Window};
+use adw::prelude::*;
+use eightzip::{
+    archive::{Archive, Job, WRONG_PASSWORD},
+    lazyfs::{Item, Kind},
+};
+use gtk::{gio, glib};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+fn item_at(archive: &Archive, path: &Path) -> Option<Item> {
+    archive.children(path.parent()?).into_iter().find(|i| i.path == path)
+}
+
+fn exists(archive: &Archive, path: &Path) -> bool {
+    path.as_os_str().is_empty() || item_at(archive, path).is_some()
+}
+
+impl Window {
+    /// The path of the archive followed by the folder shown in it.
+    pub(super) fn location(&self) -> Option<PathBuf> {
+        Some(self.archive.borrow().as_ref()?.path.components().chain(self.dir.borrow().components()).collect())
+    }
+
+    /// Goes to a path in this archive or another one. A folder on disk opens in the file manager.
+    pub(super) async fn go(self: Rc<Self>, path: PathBuf) {
+        let missing = || self.toast(&format!("Not found: {}", path.display()));
+        let archive = self.archive.borrow().clone();
+        if let Some(archive) = archive
+            && let Ok(inside) = path.strip_prefix(&archive.path)
+        {
+            return if exists(&archive, inside) { self.reveal(inside) } else { missing() };
+        }
+        if path.is_dir() {
+            let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
+            if let Err(e) = launcher.launch_future(Some(&self.window)).await
+                && !e.matches(gtk::DialogError::Dismissed)
+            {
+                self.toast(e.message());
+            }
+            return;
+        }
+        match path.ancestors().find(|p| p.is_file()) {
+            Some(file) => {
+                let inside = path.strip_prefix(file).unwrap_or(Path::new("")).to_path_buf();
+                self.open(gio::File::for_path(file), inside, None);
+            }
+            None => missing(),
+        }
+    }
+
+    /// Shows the folder at `path` in the archive. A file is selected in its folder instead.
+    pub(super) fn reveal(self: &Rc<Self>, path: &Path) {
+        let Some(archive) = self.archive.borrow().clone() else { return };
+        let Some(parent) = path.parent().filter(|_| item_at(&archive, path).is_some_and(|i| i.kind != Kind::Dir))
+        else {
+            return self.show(path.into());
+        };
+        self.show(parent.into());
+        let position =
+            (0..self.selection.n_items()).find(|n| item_of(self.selection.item(*n)).is_some_and(|i| i.path == path));
+        if let Some(n) = position {
+            self.view.scroll_to(n, None, gtk::ListScrollFlags::SELECT | gtk::ListScrollFlags::FOCUS, None);
+        }
+    }
+
+    /// Opens an archive at the path `inside` it. With `extract_here`, also extracts it next to itself and then closes the
+    /// window; with `Some(true)`, each top-level item by itself.
+    pub(crate) fn open(self: &Rc<Self>, file: gio::File, inside: PathBuf, extract_here: Option<bool>) {
+        let Some(path) = file.path() else { return self.toast("Only local archives can be opened") };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let parent = path.parent().unwrap_or(Path::new("/"));
+            let mut extract_here = extract_here;
+            if let (Some(archive), Some(each)) = (Archive::unlisted(&path), extract_here) {
+                this.stack.set_visible_child_name("extracting");
+                let extracted = this.extract_to(&archive, &[], parent, each).await;
+                // Unless another archive was opened meanwhile, or is being opened.
+                if this.stack.visible_child_name().as_deref() != Some("extracting") {
+                    return;
+                }
+                if extracted {
+                    return this.window.close();
+                }
+                extract_here = None;
+            }
+            this.loading.set_opacity(0.0);
+            this.loading.set_fraction(0.0);
+            this.stack.set_visible_child_name("loading");
+            let job = Arc::new(Job::default());
+            let (j, bar) = (job.clone(), this.loading.clone());
+            let progress = glib::timeout_add_local(Duration::from_millis(100), move || {
+                // Only tar archives have progress.
+                bar.set_opacity(if j.fraction() > 0.0 { 1.0 } else { 0.0 });
+                bar.set_fraction(j.fraction());
+                glib::ControlFlow::Continue
+            });
+            let mut password = String::new();
+            let opened = loop {
+                let (j, p, pw) = (job.clone(), path.clone(), password.clone());
+                let opened = gio::spawn_blocking(move || j.open(&p, &pw))
+                    .await
+                    .unwrap_or_else(|_| Err("Could not read the archive".into()));
+                if !opened.as_ref().is_err_and(|e| e == WRONG_PASSWORD) {
+                    break opened.map_err(Some);
+                }
+                match this.ask_password(&path, !password.is_empty()).await {
+                    Some(p) => password = p,
+                    None => break Err(None),
+                }
+            };
+            progress.remove();
+            let opened = opened.and_then(|a| {
+                let missing = || Some(format!("Not found: {}", path.join(&inside).display()));
+                if exists(&a, &inside) { Ok(a) } else { Err(missing()) }
+            });
+            match opened {
+                Ok(archive) => {
+                    this.extract.set_sensitive(true);
+                    let archive = Rc::new(archive);
+                    *this.archive.borrow_mut() = Some(archive.clone());
+                    this.reveal(&inside);
+                    this.back.take();
+                    this.forward.take();
+                    if let Some(each) = extract_here
+                        && this.extract_to(&archive, &[], parent, each).await
+                    {
+                        // Unless another archive was opened meanwhile, or is being opened.
+                        let shown = this.archive.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, &archive));
+                        if shown && this.stack.visible_child_name().as_deref() == Some("list") {
+                            this.window.close();
+                        }
+                    }
+                }
+                Err(e) => {
+                    this.stack.set_visible_child_name(if this.archive.borrow().is_some() { "list" } else { "empty" });
+                    if let Some(e) = e {
+                        this.toast(&e);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Shows a folder of the archive, which the back button returns from.
+    pub(super) fn show(self: &Rc<Self>, dir: PathBuf) {
+        if self.archive.borrow().is_none() {
+            return;
+        }
+        let from = self.dir.replace(dir.clone());
+        if from != dir {
+            self.back.borrow_mut().push(from);
+            self.forward.take();
+        }
+        self.fill(dir);
+    }
+
+    /// Goes back in the folder history, or forward with `back` false. Does nothing at its end, or while another archive
+    /// opens.
+    pub(super) fn step(self: &Rc<Self>, back: bool) {
+        if self.stack.visible_child_name().as_deref() != Some("list") {
+            return;
+        }
+        let (source, other) = if back { (&self.back, &self.forward) } else { (&self.forward, &self.back) };
+        let Some(dir) = source.borrow_mut().pop() else { return };
+        other.borrow_mut().push(self.dir.replace(dir.clone()));
+        self.fill(dir);
+    }
+}
