@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Drag a folder out of real archives into each file manager and compare the result; copy and paste one; then `extract.sh` and `keys.sh`.
+# Drag a folder out of real archives into each file manager and compare the result; copy and paste one; then `extract.sh`, `keys.sh` and `context.sh`.
 # Usage: tools/e2e/all.sh [out-dir]   (takes about a minute; screenshots and logs stay in out-dir)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -40,5 +40,7 @@ for fm in nautilus dolphin; do for a in t.7z t.tar.gz; do c "copy-$fm-$a" "$fm" 
   else echo "FAIL extract (see $out/extract.txt)"; false; fi; } & pids+=($!)
 { if tools/e2e/keys.sh "$out/keys" > "$out/keys.txt" 2>&1; then echo "PASS keys"
   else echo "FAIL keys (see $out/keys.txt)"; false; fi; } & pids+=($!)
+{ if tools/e2e/context.sh "$out/context" > "$out/context.txt" 2>&1; then echo "PASS context"
+  else echo "FAIL context (see $out/context.txt)"; false; fi; } & pids+=($!)
 for p in "${pids[@]}"; do wait "$p" || fail=1; done
 exit $fail
