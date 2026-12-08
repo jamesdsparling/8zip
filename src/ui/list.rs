@@ -164,6 +164,45 @@ fn size_text(e: &Entry) -> String {
     }
 }
 
+/// What the floating bar says of the selected entries, worded as in Nautilus (`nautilus_files_view_display_selection_info`
+/// in `nautilus-files-view.c`): its primary and details labels, the details empty when they have no text. `None` when
+/// nothing is selected.
+pub(super) fn selection_status(selected: &[Entry]) -> Option<(String, String)> {
+    let plural = |n: usize, one: &str, many: &str| format!("{} {}", grouped(n as u64), if n == 1 { one } else { many });
+    let (folders, others): (Vec<_>, Vec<_>) = selected.iter().partition(|e| e.item().kind == Kind::Dir);
+    let first = || format!("“{}” selected", selected[0].name());
+    let folder_items: usize = folders.iter().map(|e| e.size() as usize).sum();
+    let sizes: Vec<_> = others.iter().filter_map(|e| e.item().size).collect();
+    let size = (!sizes.is_empty()).then(|| format!("({})", glib::format_size(sizes.iter().sum())));
+    let (folder_count, folder_details) = match folders.len() {
+        1 => (
+            if others.is_empty() { first() } else { plural(1, "folder selected", "") },
+            format!("(containing {})", plural(folder_items, "item", "items")),
+        ),
+        n => (
+            plural(n, "folder selected", "folders selected"),
+            format!("(containing a total of {})", plural(folder_items, "item", "items")),
+        ),
+    };
+    let other_count = match (folders.len(), others.len()) {
+        (0, 1) => first(),
+        (0, n) => plural(n, "item selected", "items selected"),
+        (_, n) => plural(n, "other item selected", "other items selected"),
+    };
+    match (folders.len(), others.len()) {
+        (0, 0) => None,
+        (0, _) => Some((other_count, size.unwrap_or_default())),
+        (_, 0) => Some((folder_count, folder_details)),
+        _ => {
+            let others = match size {
+                Some(size) => format!("{other_count} {size}"),
+                None => other_count,
+            };
+            Some((format!("{folder_count} {folder_details}, {others}"), String::new()))
+        }
+    }
+}
+
 fn modified_text(e: &Entry) -> String {
     let Ok(time) = glib::DateTime::from_unix_local(e.mtime()) else { return String::new() };
     let relative = glib::DateTime::now_local().ok().and_then(|now| relative_date(&time, &now));
@@ -539,6 +578,19 @@ fn relative_date(time: &glib::DateTime, now: &glib::DateTime) -> Option<String> 
         _ => return None,
     })
 }
+// TEMP until the owns question is answered.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,6 +624,40 @@ mod tests {
             0,
             Details::default(),
         )
+    }
+
+    fn folder(path: &str, count: u64) -> Entry {
+        let item = Item { path: path.into(), kind: Kind::Dir, size: None, mtime: UNIX_EPOCH, executable: false };
+        Entry::new(item, count, Details::default())
+    }
+
+    /// The floating bar words each case as Nautilus does.
+    #[test]
+    fn selection_statuses() {
+        let status = |entries: Vec<Entry>| selection_status(&entries);
+        let s = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(status(vec![]), None);
+        assert_eq!(status(vec![entry("a.txt", 12, 0)]), s("“a.txt” selected", "(12 bytes)"));
+        let files = (0..3).map(|n| entry(&format!("{n}.txt"), 8, 0)).collect();
+        assert_eq!(status(files), s("3 items selected", "(24 bytes)"));
+        let many = (0..1234).map(|n| entry(&format!("{n}.txt"), 1000, 0)).collect();
+        assert_eq!(status(many), s("1,234 items selected", "(1.2\u{a0}MB)"));
+        assert_eq!(status(vec![folder("Music", 1)]), s("“Music” selected", "(containing 1 item)"));
+        assert_eq!(status(vec![folder("empty", 0)]), s("“empty” selected", "(containing 0 items)"));
+        assert_eq!(
+            status(vec![folder("empty", 0), folder("Music", 1)]),
+            s("2 folders selected", "(containing a total of 1 item)")
+        );
+        assert_eq!(
+            status(vec![folder("empty", 0), folder("Music", 1), entry("file01.txt", 8, 0)]),
+            s("2 folders selected (containing a total of 1 item), 1 other item selected (8 bytes)", "")
+        );
+        assert_eq!(
+            status(vec![folder("Documents", 2), entry("a", 1, 0), entry("b", 2, 0)]),
+            s("1 folder selected (containing 2 items), 2 other items selected (3 bytes)", "")
+        );
+        let link = Item { path: "l".into(), kind: Kind::Symlink, size: None, mtime: UNIX_EPOCH, executable: false };
+        assert_eq!(status(vec![Entry::new(link, 0, Details::default())]), s("“l” selected", ""));
     }
 
     fn names(mut entries: Vec<Entry>, compare: fn(&Entry, &Entry) -> Ordering) -> Vec<String> {

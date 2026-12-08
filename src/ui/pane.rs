@@ -1,11 +1,22 @@
 //! The pane: one archive, the folder shown and its history, the list, its toasts and the progress of its jobs. The
 //! modules add its methods for each area.
 
-use super::{browse::Browsed, list::list, navigate::Visit, shared::Shared};
+use super::{
+    browse::Browsed,
+    entry::Entry,
+    list::{list, selection_status},
+    navigate::Visit,
+    shared::Shared,
+};
 use adw::prelude::*;
 use eightzip::archive::Archive;
-use gtk::{gio, glib};
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use gtk::{gio, glib, graphene, pango};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 /// See `Pane::shown`.
 pub(super) type Shown = dyn Fn(&Rc<Pane>);
@@ -82,6 +93,7 @@ impl Pane {
         let overlay =
             gtk::Overlay::builder().child(&gtk::ScrolledWindow::builder().child(&view).vexpand(true).build()).build();
         overlay.add_overlay(&folder_empty);
+        add_floating_bar(&overlay, &selection);
         stack.add_named(&overlay, Some("list"));
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&stack));
@@ -112,5 +124,172 @@ impl Pane {
 
     pub(crate) fn toast(&self, text: &str) {
         self.toasts.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
+    }
+}
+
+/// A timeout that can be replaced or removed before it runs.
+#[derive(Clone, Default)]
+struct Timeout(Rc<RefCell<Option<glib::SourceId>>>);
+
+impl Timeout {
+    fn remove(&self) {
+        if let Some(id) = self.0.take() {
+            id.remove();
+        }
+    }
+
+    /// Runs `f` after `ms`, instead of what was due.
+    fn set(&self, ms: u32, f: impl FnOnce() + 'static) {
+        self.remove();
+        let slot = self.0.clone();
+        *self.0.borrow_mut() = Some(glib::timeout_add_local_once(Duration::from_millis(ms.into()), move || {
+            slot.take();
+            f();
+        }));
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.borrow().is_some()
+    }
+}
+
+/// The floating bar at the bottom right of the list, with the rules of Nautilus's (`nautilus-floating-bar.c`, and
+/// `set_floating_bar_status` in `nautilus-files-view.c`): it tells what is selected (see `selection_status`) and is hidden
+/// while nothing is. The text follows a change after half the double-click time, and the bar lets clicks through for
+/// the whole of it, so that it never takes the second click of a double click. It hides while the pointer is over it.
+struct FloatingBar {
+    bar: gtk::Box,
+    primary: gtk::Label,
+    details: gtk::Label,
+    /// Shows the status of the selection.
+    status: Timeout,
+    /// Lets the bar take clicks again.
+    passthrough: Timeout,
+    /// Checks whether the pointer has left the bar, while it hides it.
+    hover: Timeout,
+    /// Where the pointer is in the overlay, while it is in it.
+    pointer: Cell<Option<graphene::Point>>,
+}
+
+fn add_floating_bar(overlay: &gtk::Overlay, selection: &gtk::MultiSelection) {
+    let primary = gtk::Label::builder().ellipsize(pango::EllipsizeMode::Middle).single_line_mode(true).build();
+    let details = gtk::Label::builder().single_line_mode(true).build();
+    let labels = gtk::Box::builder()
+        .spacing(6)
+        .hexpand(true)
+        .margin_top(2)
+        .margin_bottom(2)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    labels.append(&primary);
+    labels.append(&details);
+    let bar = gtk::Box::builder()
+        .spacing(8)
+        .halign(gtk::Align::End)
+        .valign(gtk::Align::End)
+        .margin_top(4)
+        .margin_bottom(4)
+        .margin_start(4)
+        .margin_end(4)
+        .css_classes(["floating-bar"])
+        .visible(false)
+        .build();
+    bar.append(&labels);
+    overlay.add_overlay(&bar);
+    let this = Rc::new(FloatingBar {
+        bar,
+        primary,
+        details,
+        status: Timeout::default(),
+        passthrough: Timeout::default(),
+        hover: Timeout::default(),
+        pointer: Cell::default(),
+    });
+    let t = Rc::downgrade(&this);
+    selection.connect_selection_changed(move |s, _, _| {
+        if let Some(t) = t.upgrade() {
+            t.changed(s);
+        }
+    });
+    let t = Rc::downgrade(&this);
+    selection.connect_items_changed(move |s, _, _, _| {
+        if let Some(t) = t.upgrade() {
+            t.changed(s);
+        }
+    });
+    // In the capture phase, as in Nautilus, so that it sees the pointer over the list and over the bar alike.
+    let motion = gtk::EventControllerMotion::builder().propagation_phase(gtk::PropagationPhase::Capture).build();
+    let t = this.clone();
+    motion.connect_motion(move |m, x, y| {
+        if let Some(overlay) = m.widget() {
+            t.moved(&overlay, graphene::Point::new(x as f32, y as f32));
+        }
+    });
+    motion.connect_leave(move |_| this.pointer.set(None));
+    overlay.add_controller(motion);
+}
+
+impl FloatingBar {
+    /// Shows the status of `selection` after half the double-click time, letting clicks through until a double click
+    /// is over.
+    fn changed(self: &Rc<Self>, selection: &gtk::MultiSelection) {
+        let double_click = self.bar.settings().gtk_double_click_time().max(0) as u32;
+        self.bar.set_can_target(false);
+        let t = Rc::downgrade(self);
+        self.passthrough.set(double_click, move || {
+            if let Some(t) = t.upgrade() {
+                t.bar.set_can_target(true);
+            }
+        });
+        let t = Rc::downgrade(self);
+        let selection = selection.downgrade();
+        self.status.set(double_click / 2, move || {
+            if let (Some(t), Some(selection)) = (t.upgrade(), selection.upgrade()) {
+                t.show(&selection);
+            }
+        });
+    }
+
+    fn show(&self, selection: &gtk::MultiSelection) {
+        let set = selection.selection();
+        let entries: Vec<Entry> =
+            (0..set.size()).filter_map(|n| selection.item(set.nth(n as u32)).and_downcast()).collect();
+        let Some((primary, details)) = selection_status(&entries) else {
+            self.bar.set_visible(false);
+            self.hover.remove();
+            return;
+        };
+        self.primary.set_text(&primary);
+        self.primary.set_visible(!primary.is_empty());
+        self.details.set_text(&details);
+        self.details.set_visible(!details.is_empty());
+        self.bar.set_visible(true);
+    }
+
+    /// The pointer moved to `at` in `overlay`: over the bar, it hides it until the pointer has left where it was.
+    fn moved(self: &Rc<Self>, overlay: &gtk::Widget, at: graphene::Point) {
+        self.pointer.set(Some(at));
+        if !self.bar.is_visible() || self.hover.is_set() {
+            return;
+        }
+        if let Some(bounds) = self.bar.compute_bounds(overlay)
+            && bounds.contains_point(&at)
+        {
+            self.check_hover(bounds);
+        }
+    }
+
+    /// Hides the bar while the pointer is in `bounds`, checking every 100 ms as Nautilus does.
+    fn check_hover(self: &Rc<Self>, bounds: graphene::Rect) {
+        let t = Rc::downgrade(self);
+        self.hover.set(100, move || {
+            let Some(t) = t.upgrade() else { return };
+            let inside = t.pointer.get().is_some_and(|p| bounds.contains_point(&p));
+            t.bar.set_visible(!inside);
+            if inside {
+                t.check_hover(bounds);
+            }
+        });
     }
 }
