@@ -60,7 +60,7 @@ not even for files copied in Nautilus.
 Browse in Files (header bar and main menu, `src/ui/browse.rs`) publishes the whole archive on the mount, in a folder
 named after it (`<n>/<archive name>`), and opens that with `org.freedesktop.FileManager1.ShowFolders`, or the default
 application for folders without it. Nautilus then brings search, tree and grid views, thumbnails and tabs; 8zip's own
-window keeps what is specific to archives. Measured in `docs/browse-in-files.md`.
+window keeps what is specific to archives.
 
 - As for a copy, the payload starts as `Evicted`: the first read extracts the whole archive in one pass into the cache
   (`~/.cache/8zip/drag/<n>`, on disk, not the runtime directory, which is in memory), with the progress, the time left

@@ -2,6 +2,7 @@
 name = "eightzip"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 # The command is short to type; a crate name can't start with a digit.
 [[bin]]

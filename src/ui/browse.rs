@@ -1,7 +1,6 @@
 //! Browse in Files: the whole archive as a read-only folder on the mount, shown in the file manager. The first read of
 //! a file extracts the whole archive into the cache on disk, with its progress in the pane: file managers read every
-//! image in a folder for thumbnails and sniff the type of other files, so a partial extraction would hardly save anything
-//! (docs/browse-in-files.md).
+//! image in a folder for thumbnails and sniff the type of other files, so a partial extraction would hardly save anything.
 
 use super::{pane::Pane, printable};
 use adw::prelude::*;
